@@ -57,7 +57,9 @@ jobs:
     # in CI if this endpoint is missing.
     services:
       dynamodb:
-        image: amazon/dynamodb-local:3.1.0  # its default command is `-jar DynamoDBLocal.jar -inMemory`
+        # ECR Public's copy of amazon/dynamodb-local (same digest): Docker Hub refuses anonymous pulls from GitHub-hosted
+        # runners (PLAT-918). Its default command is `-jar DynamoDBLocal.jar -inMemory`.
+        image: public.ecr.aws/aws-dynamodb-local/aws-dynamodb-local:3.1.0
         ports:
           - 8000:8000
     env:

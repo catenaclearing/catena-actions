@@ -271,7 +271,7 @@ npm ci
 npm test            # runs against an in-memory DynamoDB (dynalite), no AWS needed
 
 # The same suite with real transactions, as CI runs it (dynalite has no TransactWriteItems):
-docker run -d -p 8000:8000 amazon/dynamodb-local:3.1.0
+docker run -d -p 8000:8000 public.ecr.aws/aws-dynamodb-local/aws-dynamodb-local:3.1.0
 DEV_LOCK_DYNAMODB_ENDPOINT=http://127.0.0.1:8000 npm test
 npm run build       # rebuilds dist/
 ```

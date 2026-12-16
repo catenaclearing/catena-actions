@@ -54,7 +54,8 @@ export function mainPushEnv(overrides = {}) {
 
 /**
  * A DynamoDB that runs transactions for real (DynamoDB Local), when one is given. CI always sets it (see
- * status-checks.yaml); locally: `docker run -d -p 8000:8000 amazon/dynamodb-local:3.1.0` and
+ * status-checks.yaml); locally:
+ * `docker run -d -p 8000:8000 public.ecr.aws/aws-dynamodb-local/aws-dynamodb-local:3.1.0` and
  * `DEV_LOCK_DYNAMODB_ENDPOINT=http://127.0.0.1:8000 npm test`.
  */
 export const REAL_DYNAMODB = process.env.DEV_LOCK_DYNAMODB_ENDPOINT || null;
