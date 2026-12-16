@@ -1,4 +1,4 @@
-FROM python:3.13-slim-bookworm
+FROM public.ecr.aws/docker/library/python:3.13-slim-bookworm
 
 # Set the version of gh-token to install
 # Version string, not a secret despite the "TOKEN" in the name.
