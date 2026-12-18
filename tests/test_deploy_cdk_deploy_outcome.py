@@ -1,0 +1,474 @@
+"""How composite/deploy-cdk posts deploy outcomes to Slack (PLAT-934).
+
+Every repo that deploys with `deploy-cdk@v0` runs the outcome step, so what matters is that it can never fail or slow a
+deploy, posts only for the dev and prod accounts, mentions people only when agreed, and never leaks the Slack token.
+"""
+
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+
+ACTION_DIR = Path(__file__).resolve().parent.parent / "composite" / "deploy-cdk"
+SCRIPT = ACTION_DIR / "deploy-outcome.sh"
+
+
+def _catena_cdk_account_ids() -> dict[str, str]:
+    """The account IDs in catena_cdk, read from its source: importing it starts a Node runtime (~10 s per process)."""
+    spec = importlib.util.find_spec("catena_cdk")
+    constants = Path(spec.submodule_search_locations[0]) / "constants.py"
+    return dict(re.findall(r'^\s+(DEVELOPMENT|PRODUCTION|MANAGEMENT)\s*=\s*"(\d{12})"', constants.read_text(), re.MULTILINE))
+
+
+ACCOUNTS = _catena_cdk_account_ids()
+assert set(ACCOUNTS) == {"DEVELOPMENT", "PRODUCTION", "MANAGEMENT"}, "could not read the account IDs from catena_cdk"
+DEV, PROD, MANAGEMENT = ACCOUNTS["DEVELOPMENT"], ACCOUNTS["PRODUCTION"], ACCOUNTS["MANAGEMENT"]
+
+TOKEN = "xoxb-super-secret-token-123"
+DEV_CHANNEL = "CDEV"
+PROD_CHANNEL = "CPROD"
+SUBTEAM = "S0ONCALL1"
+
+ACTION = yaml.safe_load((ACTION_DIR / "action.yaml").read_text())
+STEPS = ACTION["runs"]["steps"]
+OUTCOME_STEP = STEPS[-1]
+
+
+# --- the composite: where the step sits and how it is wired ---------------------------------------------------------
+
+
+def test_the_outcome_step_is_last_and_cannot_fail_or_be_skipped():
+    assert OUTCOME_STEP["id"] == "deploy-outcome"
+    assert OUTCOME_STEP["if"] == "always()"
+    assert OUTCOME_STEP["continue-on-error"] is True
+    assert OUTCOME_STEP["shell"] == "bash"
+
+
+def test_the_outcome_step_has_a_short_timeout_and_runs_the_script_next_to_the_action():
+    assert 0 < OUTCOME_STEP["timeout-minutes"] <= 5
+    assert OUTCOME_STEP["run"] == '"$ACTION_PATH/deploy-outcome.sh"'
+    assert OUTCOME_STEP["env"]["ACTION_PATH"] == "${{ github.action_path }}"
+    assert os.access(SCRIPT, os.X_OK)
+    assert SCRIPT.read_text().startswith("#!/bin/bash\n")
+
+
+def test_the_outcome_step_reads_the_prod_gate_outcome_and_the_dev_lock_block():
+    env = OUTCOME_STEP["env"]
+    assert env["PROD_GATE_OUTCOME"] == "${{ steps.prod-gate.outputs.outcome }}"
+    assert env["DEV_LOCK_BLOCKED_OUTCOME"] == "${{ steps.dev-lock-blocked.outcome }}"
+    assert env["IS_FAILURE"] == "${{ failure() }}"
+    assert env["IS_CANCELLED"] == "${{ cancelled() }}"
+    assert env["START_EPOCH"] == "${{ steps.deploy-start.outputs.epoch }}"
+
+
+def test_no_expression_is_inside_the_script_that_runs():
+    assert "${{" not in OUTCOME_STEP["run"]
+
+
+def test_the_start_time_step_cannot_fail_the_job():
+    start = next(item for item in STEPS if item.get("id") == "deploy-start")
+    assert start["continue-on-error"] is True
+    assert start["run"].rstrip().endswith("|| true")
+    assert STEPS.index(start) < STEPS.index(next(item for item in STEPS if item.get("id") == "prod-gate"))
+
+
+def test_the_new_inputs_and_their_defaults():
+    inputs = ACTION["inputs"]
+    assert inputs["deploy_notify_dev_channel"]["default"] == "C0C8QNN8YBX"
+    assert inputs["deploy_notify_prod_channel"]["default"] == ""
+    assert inputs["deploy_notify_oncall_subteam"]["default"] == ""
+    assert inputs["deploy_notify_token_secret"]["default"] == "/platform/deploy-notify/slack-bot-token"
+    assert inputs["prod_account_id"]["default"] == PROD
+    for name in (
+        "deploy_notify_dev_channel",
+        "deploy_notify_prod_channel",
+        "deploy_notify_oncall_subteam",
+        "deploy_notify_token_secret",
+    ):
+        assert inputs[name]["required"] is False
+
+
+# --- the script, with a fake aws and a fake curl on PATH --------------------------------------------------------------
+
+
+@pytest.fixture(name="fakes")
+def fakes_fixture(tmp_path: Path) -> Path:
+    """Fake `aws` (sts and secretsmanager) and fake `curl` (logs argv, stdin and body; can fail or answer anything)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    aws = bin_dir / "aws"
+    aws.write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> "$AWS_LOG"\n'
+        'case "$1" in\n'
+        "  sts)\n"
+        '    [ -n "$FAKE_AWS_FAIL" ] && { echo boom >&2; exit 255; }\n'
+        '    echo "$FAKE_AWS_ACCOUNT" ;;\n'
+        "  secretsmanager)\n"
+        '    [ -n "$FAKE_SECRET_FAIL" ] && { echo "AccessDenied" >&2; exit 254; }\n'
+        '    echo "$FAKE_TOKEN" ;;\n'
+        "esac\n"
+    )
+    aws.chmod(0o755)
+    curl = bin_dir / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> "$CURL_LOG"\n'
+        'cat > "$CURL_STDIN"\n'
+        "while [ $# -gt 0 ]; do\n"
+        '  case "$1" in --data-binary) case "$2" in @*) cat "${2#@}" > "$CURL_BODY" ;; esac ;; esac\n'
+        "  shift\n"
+        "done\n"
+        '[ -n "$FAKE_CURL_EXIT" ] && exit "$FAKE_CURL_EXIT"\n'
+        'echo "${FAKE_CURL_RESPONSE:-{\\"ok\\":true\\}}"\n'
+    )
+    curl.chmod(0o755)
+    return bin_dir
+
+
+class Result:
+    def __init__(self, code: int, output: str, tmp_path: Path):
+        self.code = code
+        self.output = output
+        self.curl_log = (tmp_path / "curl.log").read_text() if (tmp_path / "curl.log").exists() else ""
+        self.curl_stdin = (tmp_path / "curl.stdin").read_text() if (tmp_path / "curl.stdin").exists() else ""
+        body = tmp_path / "curl.body"
+        self.body = json.loads(body.read_text()) if body.exists() else None
+        self.aws_log = (tmp_path / "aws.log").read_text() if (tmp_path / "aws.log").exists() else ""
+
+    @property
+    def posted(self) -> bool:
+        return self.body is not None
+
+    @property
+    def text(self) -> str:
+        return self.body["text"]
+
+
+def run_script(tmp_path: Path, fakes: Path, path: str | None = None, **overrides: str) -> Result:
+    env = {
+        "PATH": path or f"{fakes}{os.pathsep}{os.environ['PATH']}",
+        "TMPDIR": str(tmp_path),
+        "AWS_LOG": str(tmp_path / "aws.log"),
+        "CURL_LOG": str(tmp_path / "curl.log"),
+        "CURL_STDIN": str(tmp_path / "curl.stdin"),
+        "CURL_BODY": str(tmp_path / "curl.body"),
+        "FAKE_AWS_ACCOUNT": PROD,
+        "FAKE_TOKEN": TOKEN,
+        "DEV_LOCK_ACCOUNT_ID": DEV,
+        "PROD_ACCOUNT_ID": PROD,
+        "CHANNEL_DEV": DEV_CHANNEL,
+        "CHANNEL_PROD": PROD_CHANNEL,
+        "ONCALL_SUBTEAM": SUBTEAM,
+        "TOKEN_SECRET": "/platform/deploy-notify/slack-bot-token",
+        "STACK_NAME": "Example-Stack",
+        "START_EPOCH": str(int(time.time()) - 125),
+        "PROD_GATE_OUTCOME": "",
+        "DEV_LOCK_BLOCKED_OUTCOME": "skipped",
+        "IS_CANCELLED": "false",
+        "IS_FAILURE": "false",
+        "REF_NAME": "main",
+        "PR_NUMBER": "",
+        "GITHUB_ACTOR": "octocat",
+        "GITHUB_REPOSITORY": "catenaclearing/example",
+        "GITHUB_RUN_ID": "4242",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_SHA": "0123456789abcdef0123456789abcdef01234567",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_SERVER_URL": "https://github.com",
+        **overrides,
+    }
+    result = subprocess.run(["/bin/bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    return Result(result.returncode, result.stdout + result.stderr, tmp_path)
+
+
+def prod(tmp_path, fakes, **overrides):
+    return run_script(tmp_path, fakes, FAKE_AWS_ACCOUNT=PROD, **overrides)
+
+
+def dev(tmp_path, fakes, **overrides):
+    return run_script(tmp_path, fakes, FAKE_AWS_ACCOUNT=DEV, **overrides)
+
+
+OUTCOMES = {
+    "success": {},
+    "failure": {"IS_FAILURE": "true"},
+    "cancelled": {"IS_CANCELLED": "true"},
+    "held": {"IS_FAILURE": "true", "PROD_GATE_OUTCOME": "held"},
+    "blocked": {"IS_FAILURE": "true", "DEV_LOCK_BLOCKED_OUTCOME": "failure"},
+}
+
+
+# environment selection
+
+
+def test_a_prod_success_posts_one_message_without_mentions_to_the_prod_channel(tmp_path, fakes):
+    result = prod(tmp_path, fakes)
+    assert result.code == 0
+    assert result.body["channel"] == PROD_CHANNEL
+    assert "<!" not in result.text
+    assert "succeeded" in result.text
+    assert len(result.curl_log.splitlines()) == 1
+    assert "thread_ts" not in result.body
+
+
+def test_a_dev_push_to_main_success_posts_to_the_dev_channel_without_mentions(tmp_path, fakes):
+    result = dev(tmp_path, fakes)
+    assert result.code == 0
+    assert result.body["channel"] == DEV_CHANNEL
+    assert "<!" not in result.text
+
+
+@pytest.mark.parametrize("account", [MANAGEMENT, "000000000000"], ids=["management", "unknown"])
+def test_other_accounts_post_nothing_and_make_no_slack_call(tmp_path, fakes, account):
+    result = run_script(tmp_path, fakes, FAKE_AWS_ACCOUNT=account, IS_FAILURE="true")
+    assert (result.code, result.posted, result.curl_log) == (0, False, "")
+    assert "neither the development nor the production account" in result.output
+    assert "secretsmanager" not in result.aws_log
+
+
+def test_a_failed_account_lookup_posts_nothing(tmp_path, fakes):
+    result = run_script(tmp_path, fakes, FAKE_AWS_FAIL="1", IS_FAILURE="true")
+    assert (result.code, result.posted, result.curl_log) == (0, False, "")
+    assert "could not tell which AWS account" in result.output
+
+
+def test_blank_account_settings_post_nothing_and_never_match_a_failed_lookup(tmp_path, fakes):
+    both = run_script(tmp_path, fakes, DEV_LOCK_ACCOUNT_ID="", PROD_ACCOUNT_ID="", IS_FAILURE="true")
+    assert (both.code, both.posted, both.curl_log) == (0, False, "")
+    assert "both blank" in both.output
+    empty_answer = run_script(tmp_path, fakes, FAKE_AWS_ACCOUNT="", PROD_ACCOUNT_ID="", IS_FAILURE="true")
+    assert (empty_answer.code, empty_answer.posted) == (0, False)
+    blank_prod = run_script(tmp_path, fakes, FAKE_AWS_ACCOUNT=PROD, PROD_ACCOUNT_ID="")
+    assert (blank_prod.code, blank_prod.posted) == (0, False)
+
+
+@pytest.mark.parametrize(("env_name", "var"), [("prod", "CHANNEL_PROD"), ("dev", "CHANNEL_DEV")])
+def test_a_blank_channel_turns_that_environment_off(tmp_path, fakes, env_name, var):
+    runner = prod if env_name == "prod" else dev
+    result = runner(tmp_path, fakes, IS_FAILURE="true", **{var: " "})
+    assert (result.code, result.posted, result.curl_log) == (0, False, "")
+    assert "is blank" in result.output
+
+
+# mention matrix
+
+
+@pytest.mark.parametrize("outcome", list(OUTCOMES))
+def test_prod_mentions_by_outcome(tmp_path, fakes, outcome):
+    result = prod(tmp_path, fakes, **OUTCOMES[outcome])
+    assert result.code == 0
+    if outcome == "failure":
+        assert result.text.startswith(f"<!here> <!subteam^{SUBTEAM}>")
+    else:
+        assert "<!" not in result.text
+
+
+@pytest.mark.parametrize("outcome", list(OUTCOMES))
+def test_dev_mentions_by_outcome_and_never_the_subteam(tmp_path, fakes, outcome):
+    result = dev(tmp_path, fakes, **OUTCOMES[outcome])
+    assert result.code == 0
+    assert "subteam" not in result.text
+    if outcome == "failure":
+        assert result.text.startswith("<!here> ")
+    else:
+        assert "<!" not in result.text
+
+
+def test_a_prod_failure_without_a_subteam_posts_with_here_only_and_warns(tmp_path, fakes):
+    result = prod(tmp_path, fakes, IS_FAILURE="true", ONCALL_SUBTEAM="")
+    assert result.text.startswith("<!here> ")
+    assert "subteam" not in result.text
+    assert "::warning::" in result.output
+
+
+def test_a_malformed_subteam_id_is_not_put_in_the_message(tmp_path, fakes):
+    result = prod(tmp_path, fakes, IS_FAILURE="true", ONCALL_SUBTEAM="S1> <!channel")
+    assert "<!channel" not in result.text
+    assert "subteam" not in result.text
+
+
+# the dev event filter
+
+
+@pytest.mark.parametrize(
+    ("event", "ref"),
+    [("pull_request", "refs/pull/7/merge"), ("push", "refs/heads/feature"), ("workflow_dispatch", "refs/heads/main"), ("labeled", "")],
+)
+@pytest.mark.parametrize("outcome", ["success", "cancelled", "held", "blocked"])
+def test_dev_non_failures_post_only_for_pushes_to_main(tmp_path, fakes, event, ref, outcome):
+    result = dev(tmp_path, fakes, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, **OUTCOMES[outcome])
+    assert (result.code, result.posted, result.curl_log) == (0, False, "")
+    assert "only posted for pushes to main" in result.output
+
+
+@pytest.mark.parametrize(("event", "ref"), [("pull_request", "refs/pull/7/merge"), ("push", "refs/heads/feature"), ("labeled", "")])
+def test_dev_failures_always_post(tmp_path, fakes, event, ref):
+    result = dev(tmp_path, fakes, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, IS_FAILURE="true")
+    assert result.posted
+    assert result.text.startswith("<!here> ")
+
+
+@pytest.mark.parametrize(("event", "ref"), [("pull_request", "refs/pull/7/merge"), ("push", "refs/heads/feature"), ("schedule", "")])
+def test_prod_always_posts(tmp_path, fakes, event, ref):
+    assert prod(tmp_path, fakes, GITHUB_EVENT_NAME=event, GITHUB_REF=ref).posted
+
+
+# held, blocked and a missing prod gate
+
+
+def test_held_is_reported_as_held_never_as_a_failure(tmp_path, fakes):
+    result = prod(tmp_path, fakes, **OUTCOMES["held"])
+    assert "held" in result.text.lower()
+    assert "fail" not in result.text.lower()
+    assert "<!" not in result.text
+
+
+def test_a_blocked_dev_deploy_is_reported_as_blocked_never_as_a_failure(tmp_path, fakes):
+    result = dev(tmp_path, fakes, **OUTCOMES["blocked"])
+    assert "blocked" in result.text.lower()
+    assert "fail" not in result.text.lower()
+
+
+def test_a_missing_prod_gate_output_falls_back_to_the_normal_outcome(tmp_path, fakes):
+    """The prod-gate step may not exist in a caller's version of the composite: its expression is then empty."""
+    failed = prod(tmp_path, fakes, IS_FAILURE="true", PROD_GATE_OUTCOME="")
+    assert "failed" in failed.text
+    ok = prod(tmp_path, fakes, PROD_GATE_OUTCOME="")
+    assert "succeeded" in ok.text
+    allowed = prod(tmp_path, fakes, PROD_GATE_OUTCOME="allowed", IS_FAILURE="true")
+    assert "failed" in allowed.text
+
+
+# content and escaping
+
+
+def test_the_message_has_the_agreed_content(tmp_path, fakes):
+    result = prod(tmp_path, fakes, IS_FAILURE="true", PR_NUMBER="77", REF_NAME="feature/x")
+    for expected in (
+        "catenaclearing/example",
+        "Example-Stack",
+        "prod",
+        "feature/x",
+        "PR: #77",
+        "octocat",
+        "0123456",
+        "https://github.com/catenaclearing/example/actions/runs/4242/attempts/2",
+    ):
+        assert expected in result.text, expected
+    assert re.search(r"Duration: 2m [5-9]s", result.text)
+    assert "0123456789" not in result.text
+    assert "@octocat" not in result.text
+    assert "PR:" not in prod(tmp_path, fakes).text
+
+
+def test_an_unknown_start_time_does_not_stop_the_post(tmp_path, fakes):
+    assert "Duration: unknown" in prod(tmp_path, fakes, START_EPOCH="").text
+
+
+def test_user_controlled_fields_are_escaped_for_slack(tmp_path, fakes):
+    result = prod(tmp_path, fakes, REF_NAME="a<!channel>&b", GITHUB_ACTOR="<!here>", STACK_NAME="x&<y>")
+    assert "a&lt;!channel&gt;&amp;b" in result.text
+    assert "&lt;!here&gt;" in result.text
+    assert "x&amp;&lt;y&gt;" in result.text
+    assert "<!channel" not in result.text
+    assert "<!here>" not in result.text
+
+
+def test_a_message_is_valid_json_with_awkward_characters(tmp_path, fakes):
+    assert prod(tmp_path, fakes, REF_NAME='quote" back\\slash\nnewline').posted
+
+
+# the token
+
+
+def test_the_token_is_read_from_secrets_manager_with_the_configured_secret_id(tmp_path, fakes):
+    result = prod(tmp_path, fakes, TOKEN_SECRET="/custom/secret")
+    secret_calls = [line for line in result.aws_log.splitlines() if line.startswith("secretsmanager")]
+    assert len(secret_calls) == 1
+    assert "get-secret-value --secret-id /custom/secret" in secret_calls[0]
+    assert "timeout" in secret_calls[0]
+
+
+def test_the_token_never_appears_in_argv_or_output_and_is_masked(tmp_path, fakes):
+    result = prod(tmp_path, fakes, IS_FAILURE="true")
+    assert TOKEN not in result.curl_log
+    assert TOKEN not in result.aws_log
+    assert TOKEN not in json.dumps(result.body)
+    assert result.curl_stdin == f"Authorization: Bearer {TOKEN}\n"
+    assert f"::add-mask::{TOKEN}" in result.output
+    assert result.output.replace(f"::add-mask::{TOKEN}", "").count(TOKEN) == 0
+    assert "-H @-" in result.curl_log
+    assert "--max-time" in result.curl_log
+    assert "chat.postMessage" in result.curl_log
+
+
+def test_the_token_is_not_logged_when_slack_rejects_it(tmp_path, fakes):
+    result = prod(tmp_path, fakes, FAKE_CURL_RESPONSE=f'{{"ok":false,"error":"invalid_auth","echo":"{TOKEN}"}}')
+    assert result.output.replace(f"::add-mask::{TOKEN}", "").count(TOKEN) == 0
+
+
+# every error path exits 0 and says why
+
+
+def test_a_missing_secret_or_access_denied_posts_nothing(tmp_path, fakes):
+    result = prod(tmp_path, fakes, FAKE_SECRET_FAIL="1", IS_FAILURE="true")
+    assert (result.code, result.posted, result.curl_log) == (0, False, "")
+    assert "could not read the Slack token" in result.output
+
+
+@pytest.mark.parametrize("token", ["", "None"])
+def test_an_empty_token_posts_nothing(tmp_path, fakes, token):
+    result = prod(tmp_path, fakes, FAKE_TOKEN=token)
+    assert (result.code, result.posted, result.curl_log) == (0, False, "")
+    assert "could not read the Slack token" in result.output
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"FAKE_CURL_RESPONSE": '{"ok":false,"error":"channel_not_found"}'}, "channel_not_found"),
+        ({"FAKE_CURL_RESPONSE": '{"ok":false,"error":"invalid_auth"}'}, "invalid_auth"),
+        ({"FAKE_CURL_RESPONSE": "<html>bad gateway</html>"}, "Slack rejected"),
+        ({"FAKE_CURL_RESPONSE": ""}, "Slack rejected"),
+        ({"FAKE_CURL_EXIT": "28"}, "curl exited with 28"),
+        ({"FAKE_CURL_EXIT": "6"}, "curl exited with 6"),
+    ],
+    ids=["channel", "bad-token", "html", "empty", "timeout", "network"],
+)
+def test_a_slack_error_exits_zero_with_a_reason(tmp_path, fakes, overrides, reason):
+    result = prod(tmp_path, fakes, IS_FAILURE="true", **overrides)
+    assert result.code == 0
+    assert reason in result.output
+
+
+@pytest.mark.parametrize("missing", ["jq", "curl", "aws"])
+def test_missing_tooling_exits_zero_with_a_reason(tmp_path, fakes, missing):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("date", "mktemp", "rm", "cat", "jq", "sh"):
+        found = shutil.which(name)
+        if found and name != missing:
+            (tools / name).symlink_to(found)
+    for name in ("aws", "curl"):
+        if name != missing:
+            (tools / name).symlink_to(fakes / name)
+    result = run_script(tmp_path, fakes, path=str(tools), IS_FAILURE="true")
+    assert result.code == 0
+    assert f"{missing} is not available" in result.output
+    assert not result.posted
+
+
+def test_the_script_exits_zero_with_nothing_configured(tmp_path, fakes):
+    env = {"PATH": f"{fakes}{os.pathsep}{os.environ['PATH']}", "AWS_LOG": str(tmp_path / "a"), "CURL_LOG": str(tmp_path / "c")}
+    result = subprocess.run(["/bin/bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert result.returncode == 0
