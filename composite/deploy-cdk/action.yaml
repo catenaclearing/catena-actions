@@ -109,6 +109,34 @@ inputs:
     required: false
     default: catena-prod-deploy-control
 
+  deploy_notify_dev_channel:
+    description: >-
+      Slack channel ID that receives deploy outcomes of the development account (PLAT-934). Blank turns dev outcome
+      posts off.
+    required: false
+    default: C0C8QNN8YBX
+
+  deploy_notify_prod_channel:
+    description: >-
+      Slack channel ID that receives deploy outcomes of the production account (PLAT-934). Blank (the default) turns
+      prod outcome posts off.
+    required: false
+    default: ""
+
+  deploy_notify_oncall_subteam:
+    description: >-
+      Slack user group ID mentioned, with @here, when a production deploy fails. Blank posts the failure with @here
+      only. Never mentioned for dev.
+    required: false
+    default: ""
+
+  deploy_notify_token_secret:
+    description: >-
+      Name of the AWS Secrets Manager secret (in the account in use) that holds the Slack bot token used to post
+      deploy outcomes.
+    required: false
+    default: /platform/deploy-notify/slack-bot-token
+
 runs:
   using: composite
   steps:
@@ -124,6 +152,13 @@ runs:
         esac
       env:
         LANGUAGE: ${{ inputs.language }}
+
+    # Start time for the deploy outcome post (PLAT-934). It can never fail the job.
+    - name: Record the deploy start time
+      id: deploy-start
+      continue-on-error: true
+      shell: bash
+      run: 'echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT" || true'
 
     - name: Set up pnpm
       if: inputs.language == 'typescript'
@@ -403,3 +438,37 @@ runs:
         ASSET_BUILD_CONCURRENCY: ${{ inputs.asset_build_concurrency }}
         PREBUILT_ASSEMBLY: ${{ steps.prebuild.outputs.assembly }}
         LANGUAGE: ${{ inputs.language }}
+
+    # Deploy outcome (PLAT-934): always last, and can never fail the job (the script exits 0, continue-on-error and the
+    # timeout are the extra nets). Posts to Slack in the dev and prod accounts only; the script decides and says why.
+    - name: Post the deploy outcome to Slack
+      id: deploy-outcome
+      if: always()
+      continue-on-error: true
+      timeout-minutes: 2
+      shell: bash
+      run: '"$ACTION_PATH/deploy-outcome.sh"'
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        DEV_LOCK_ACCOUNT_ID: ${{ inputs.dev_lock_account_id }}
+        PROD_ACCOUNT_ID: ${{ inputs.prod_account_id }}
+        CHANNEL_DEV: ${{ inputs.deploy_notify_dev_channel }}
+        CHANNEL_PROD: ${{ inputs.deploy_notify_prod_channel }}
+        ONCALL_SUBTEAM: ${{ inputs.deploy_notify_oncall_subteam }}
+        TOKEN_SECRET: ${{ inputs.deploy_notify_token_secret }}
+        STACK_NAME: ${{ inputs.stack_name }}
+        START_EPOCH: ${{ steps.deploy-start.outputs.epoch }}
+        PROD_GATE_OUTCOME: ${{ steps.prod-gate.outputs.outcome }}
+        DEV_LOCK_BLOCKED_OUTCOME: ${{ steps.dev-lock-blocked.outcome }}
+        IS_CANCELLED: ${{ cancelled() }}
+        IS_FAILURE: ${{ failure() }}
+        REF_NAME: ${{ github.head_ref || github.ref_name }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        GITHUB_SHA: ${{ github.sha }}
+        GITHUB_REF: ${{ github.ref }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
