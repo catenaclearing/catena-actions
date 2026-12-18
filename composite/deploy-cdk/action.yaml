@@ -95,6 +95,20 @@ inputs:
     required: false
     default: "339713031246"
 
+  prod_account_id:
+    description: >-
+      The production AWS account ID. Production-only steps (the prod gate, and outcome posts to the prod channel) act
+      only when the credentials in use belong to this account.
+    required: false
+    default: "654654184386"
+
+  prod_gate_table_name:
+    description: >-
+      DynamoDB table (in aws_region of the production account) that holds the prod freeze, quicksilver and held-run
+      state read by the prod gate (PLAT-936).
+    required: false
+    default: catena-prod-deploy-control
+
 runs:
   using: composite
   steps:
@@ -201,6 +215,28 @@ runs:
         role-to-assume: ${{ inputs.role_to_assume }}
         role-session-name: ${{ github.event.repository.name }}-${{ github.actor }}
         aws-region: ${{ inputs.aws_region }}
+
+    # Prod gate (PLAT-936): in the production account only, stops the deploy while prod is frozen or held by someone
+    # else's quicksilver, before anything is built. No continue-on-error: it fails the job, and fails closed when the
+    # state cannot be read. It judges github.actor (not triggering_actor), so a bot re-run counts as the original author.
+    - name: Check the prod deploy gate
+      id: prod-gate
+      shell: bash
+      run: 'bash "$ACTION_PATH/prod-gate.sh"'
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        PROD_ACCOUNT_ID: ${{ inputs.prod_account_id }}
+        PROD_GATE_TABLE_NAME: ${{ inputs.prod_gate_table_name }}
+        STACK_NAME: ${{ inputs.stack_name }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        GITHUB_JOB: ${{ github.job }}
+        GITHUB_SHA: ${{ github.sha }}
+        GITHUB_REF: ${{ github.ref }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        AWS_REGION: ${{ inputs.aws_region }}
 
     # Dev environment lock (PLAT-473). Three steps, built so that nothing here can fail a deploy by accident:
     #   1. the gate decides, and can never fail (script exits 0, and continue-on-error as a second net);
