@@ -1,0 +1,64 @@
+---
+name: Migration Order Check
+description: >-
+  The same check deploy-cdk runs before a pull request's dev deploy, as a status check of its own: when a pull request
+  adds an Alembic revision file, its description must show the migration was handled in the right order for the
+  stage. With stage "prod" and the check required on main, an additive migration cannot be merged (and so deployed to
+  production) before its "prod" line is ticked. It reads the pull request only; it needs no AWS or database access.
+
+inputs:
+  machine_user_pat:
+    description: Github Catena Machine User Personal Access Token (PAT), used to read the pull request
+    required: true
+
+  stage:
+    description: >-
+      Which line of the Migration section an additive migration needs ticked: "prod" (before the merge) or "dev".
+    required: false
+    default: prod
+
+  mode:
+    description: >-
+      "report" (the default) warns and passes. "enforce" fails the check. "off" skips it. Neither mode fails because
+      the check itself could not run.
+    required: false
+    default: report
+
+  migration_paths:
+    description: Regular expression (Python) for the revision files, matched against each path the pull request adds.
+    required: false
+    default: '(^|/)database/(.+/)?versions/[^/]+\.py$'
+
+outputs:
+  result:
+    description: >-
+      "not-needed" (no revision file added), "ok", "missing" (the description lacks what the rule asks for),
+      "skipped" or "unknown".
+    value: ${{ steps.check.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    # The script lives with deploy-cdk, its other caller. GitHub downloads the whole repository for an action, so the
+    # sibling directory is there.
+    - name: Check the migration order
+      id: check
+      continue-on-error: true
+      shell: bash
+      run: python3 "$ACTION_PATH/../deploy-cdk/migration_order_check.py"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.machine_user_pat }}
+        MIGRATION_CHECK_MODE: ${{ inputs.mode }}
+        MIGRATION_CHECK_STAGE: ${{ inputs.stage }}
+        MIGRATION_CHECK_PATHS: ${{ inputs.migration_paths }}
+
+    - name: Fail, the migration has not been run
+      if: steps.check.outputs.blocked == 'true'
+      shell: bash
+      run: |
+        echo "::error::This pull request adds an additive migration that its description does not show as run on $STAGE."
+        echo "::error::The 'Check the migration order' step above and the job summary say what to add."
+        exit 1
+      env:
+        STAGE: ${{ inputs.stage }}

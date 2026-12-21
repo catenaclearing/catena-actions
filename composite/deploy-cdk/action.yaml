@@ -11,6 +11,8 @@ description: >-
   overwrite each other. Those deploys synthesize the app and publish its assets
   before taking the lock, so a deploy waiting for dev only has to deploy once it
   gets it. Every other deploy is unaffected.
+  A pull request's deploy also checks, when the pull request adds an Alembic revision file, that its description says
+  the migration was run in the right order (migration_check). By default it only reports.
 
 inputs:
   role_to_assume:
@@ -95,6 +97,24 @@ inputs:
     required: false
     default: "339713031246"
 
+  migration_check:
+    description: >-
+      What a pull request's deploy does when the pull request adds an Alembic revision file (migration_paths) and its
+      description does not show the migration was handled in the right order: a "## Migration" section with
+      "Type: additive" or "Type: destructive" and, for an additive one, a ticked
+      "- [x] dev: upgrade run <time>, alembic-current = <id>" line naming the pull request's newest revision.
+      "report" (the default) warns and deploys. "enforce" stops the deploy. "off" skips the check. Deploys from a push
+      (main, and so production) are never checked, and neither mode stops a deploy because the check itself could not
+      run.
+    required: false
+    default: report
+
+  migration_paths:
+    description: >-
+      Regular expression (Python) for the revision files, matched against each path the pull request adds.
+    required: false
+    default: '(^|/)database/(.+/)?versions/[^/]+\.py$'
+
 runs:
   using: composite
   steps:
@@ -110,6 +130,40 @@ runs:
         esac
       env:
         LANGUAGE: ${{ inputs.language }}
+
+    # Migration order check. Migrations are run by hand, so this cannot run one or look at the database: it reads the
+    # pull request. Built like the dev lock below, so that nothing here can fail a deploy by accident:
+    #   1. the check decides, and can never fail (the script exits 0, and continue-on-error as a second net);
+    #   2. only a deliberate block (mode enforce, and the description lacks what the rule asks for) stops the deploy,
+    #      in the step after it.
+    # It comes first so a blocked deploy stops before anything is installed or built. Only pull request runs are checked:
+    # a push to main is already merged, and stopping it there would leave main undeployed.
+    - name: Check the migration order
+      id: migration-check
+      if: github.event_name == 'pull_request' && inputs.migration_check != 'off'
+      continue-on-error: true
+      shell: bash
+      run: |
+        if ! command -v python3 > /dev/null; then
+          echo "::warning title=Migration order::python3 is not on this runner; not checking the migration order."
+          exit 0
+        fi
+        python3 "$ACTION_PATH/migration_order_check.py"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.machine_user_pat }}
+        MIGRATION_CHECK_MODE: ${{ inputs.migration_check }}
+        MIGRATION_CHECK_STAGE: dev
+        MIGRATION_CHECK_PATHS: ${{ inputs.migration_paths }}
+
+    - name: Stop the deploy, the migration has not been run on dev
+      id: migration-check-blocked
+      if: steps.migration-check.outputs.blocked == 'true'
+      shell: bash
+      run: |
+        echo "::error::Not deploying: this pull request adds an additive migration that its description does not show as run on dev."
+        echo "::error::The 'Check the migration order' step above and the job summary say what to add. Then re-run this job."
+        exit 1
 
     - name: Set up pnpm
       if: inputs.language == 'typescript'
