@@ -128,7 +128,9 @@ def fakes_fixture(tmp_path: Path) -> Path:
         "  shift\n"
         "done\n"
         '[ -n "$FAKE_CURL_EXIT" ] && exit "$FAKE_CURL_EXIT"\n'
-        'echo "${FAKE_CURL_RESPONSE:-{\\"ok\\":true\\}}"\n'
+        # An empty FAKE_CURL_RESPONSE must answer empty, so test "set", not "non-empty"; no ${:-} default, whose
+        # quoting differs between dash (CI) and bash (macOS /bin/sh).
+        'if [ "${FAKE_CURL_RESPONSE+set}" = set ]; then printf \'%s\\n\' "$FAKE_CURL_RESPONSE"; else echo \'{"ok":true}\'; fi\n'
     )
     curl.chmod(0o755)
     return bin_dir
