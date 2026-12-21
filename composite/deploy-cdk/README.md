@@ -115,3 +115,85 @@ the step only warns and the deploy synthesizes and builds after taking the lock,
 ownership check fails, nothing is built or published, and the guard before the deploy stops the job as it always did. Production,
 management and every repo outside `dev_lock_repos` skip both the build-first step and the lock, and run the same single
 `cdk deploy` they always did.
+
+## The migration order check
+
+Alembic migrations are run by hand, and the order matters: an additive migration (new nullable column, table, index)
+runs before the code that uses it is deployed, a destructive one (drop, rename, `NOT NULL`) runs after. See
+[How to Run Alembic Migrations](https://app.notion.com/p/3f164cb8bf2f81c09c6af82b52dca588).
+
+CI cannot run a migration or look at the database, so this check reads the pull request. When a pull request's deploy
+starts and the pull request adds a revision file (`migration_paths`, by default any `.py` under a
+`database/**/versions/` folder), its description must have this section:
+
+```markdown
+## Migration
+Type: additive
+- [x] dev: upgrade run 2026-01-15 17:05 UTC, alembic-current = 0a1b2c3d4e5f
+- [ ] prod: upgrade run <time>, alembic-current = <id>
+```
+
+| `Type` | What the dev deploy needs |
+| --- | --- |
+| `additive` | The `dev` line ticked, with `alembic-current =` the pull request's newest revision ID. |
+| `destructive` | Nothing: the deploy comes first. Run the migration when it has finished, then tick the line. |
+
+The description is the only thing that decides. The check also looks at the revision's `upgrade()` for drops, renames
+and `NOT NULL`, and says so when that disagrees with the declared type, but that never stops a deploy.
+
+`migration_check` sets what happens when the section is missing or incomplete:
+
+| Value | Effect |
+| --- | --- |
+| `report` (default) | A warning annotation and a job summary saying what to add. The deploy goes ahead. |
+| `enforce` | The deploy stops before anything is installed or built. |
+| `off` | The check is skipped. |
+
+```yaml
+      - name: Deploy CDK Stack
+        uses: catenaclearing/catena-actions/composite/deploy-cdk@v0
+        with:
+          # ...
+          migration_check: enforce
+```
+
+After ticking the line, re-run the failed job: the description is read from GitHub on every run, so no new commit is
+needed. Only `pull_request` runs are checked. A push to `main` is already merged, so its dev and production deploys are
+never checked, and the check never stops a deploy because it could not run (no `gh`, GitHub not answering): it warns
+and carries on. It reads the pull request with `machine_user_pat`, so callers need no extra `permissions`.
+
+This is a reminder with a record, not proof: nothing verifies the ticked line against the database.
+
+### Before the merge
+
+Merging deploys to production, so an additive migration has to be run on prod before the merge. A dev deploy cannot
+check that. [composite/migration-check](../migration-check/action.yaml) runs the same check as a status check of its
+own, asking for the `prod` line:
+
+```yaml
+---
+name: Migration Order
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  migration-order:
+    name: Migration Order
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: catenaclearing/catena-actions/composite/migration-check@v0
+        with:
+          machine_user_pat: ${{ secrets.MACHINE_USER_PAT }}
+          mode: report
+```
+
+`edited` makes it run again when the description changes. With `mode: enforce` and the check required on `main`, a
+pull request with an additive migration cannot be merged until its `prod` line is ticked. The checkout is optional:
+without it the revision ID comes from the file name and `upgrade()` is not looked at.
