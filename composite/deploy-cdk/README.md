@@ -119,7 +119,7 @@ management and every repo outside `dev_lock_repos` skip both the build-first ste
 ## The prod gate (PLAT-936)
 
 In the production account only (`prod_account_id`, found with `aws sts get-caller-identity`), the step `prod-gate`
-runs right after the AWS credentials, before anything is built, and stops the deploy when:
+runs right after the AWS credentials, before anything is installed or built, and stops the deploy when:
 
 1. prod is **frozen**: `prod is frozen: <reason>`. A freeze wins, even over the actor's own quicksilver.
 2. **quicksilver** is active and held by someone else: `prod is held by <name> until <US Eastern time>`. The Slack user
@@ -134,6 +134,9 @@ is no composite-level `outputs` block. In any other account, or when the account
 It **fails closed**: if the state can't be read (CLI error, timeout, missing table, unexpected item shape), prod
 deploys stop with outcome `error`, unless the break-glass is on. Every `aws` call has 3 s connect / 5 s read timeouts and
 2 attempts.
+
+Only `deploy-cdk` has this gate. `deploy-cdk-static-site` does not: today only this repo's dummy development stack uses
+it, so add the gate there before using it for a production stack.
 
 ### Assumed interface (PLAT-935 builds it)
 
@@ -159,8 +162,9 @@ parameter. If the write fails after the decision, the job still fails as held, w
 SSM parameter `/platform/prod-gate/break-glass` in the production account (in `aws_region`). It is read only after a
 table read fails. If its value is exactly `on`, the deploy continues with a loud `::warning::` (outcome `allowed`); a
 missing, unreadable or any other value (`off`, `ON`, ...) stays closed. It does not override a freeze or quicksilver that
-was read successfully. Who can set it is IAM in PLAT-935 (admins only). Turn it off again by setting the value to `off`
-(or deleting the parameter) once the table is back.
+was read successfully: when quicksilver is active but the actor's GitHub link can't be read, the deploy is held and
+recorded, whatever the break-glass says. Who can set it is IAM in PLAT-935 (admins only). Turn it off again by setting
+the value to `off` (or deleting the parameter) once the table is back.
 
 ### Rollout
 

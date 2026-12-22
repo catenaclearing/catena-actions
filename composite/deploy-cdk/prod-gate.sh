@@ -43,10 +43,10 @@ fi
 # Any state we cannot read or understand ends here: the break-glass "on" lets the deploy through with a loud warning,
 # anything else (off, missing, unreadable, other values) stops it.
 unreadable() { # error text
-  local err="$1" value
-  value="$(aws "${AWS_TIMEOUTS[@]}" ssm get-parameter --name "$BREAK_GLASS_PARAMETER" \
-    --query Parameter.Value --output text 2>/dev/null)"
-  if [ "$value" = "on" ]; then
+  local err="$1"
+  # Compared as JSON: $(...) would strip trailing newlines and accept "on\n". pipefail makes a failed call count as off.
+  if aws "${AWS_TIMEOUTS[@]}" ssm get-parameter --name "$BREAK_GLASS_PARAMETER" \
+    --query Parameter.Value --output json 2>/dev/null | jq -e '. == "on"' > /dev/null 2>&1; then
     echo "::warning::PROD GATE BREAK-GLASS IS ON: could not read the prod deploy state in table '$TABLE' ($err). Deploying without the freeze/quicksilver check. Turn $BREAK_GLASS_PARAMETER off when done."
     finish allowed 0
   fi
@@ -55,16 +55,19 @@ unreadable() { # error text
 }
 
 ITEM=""
-read_item() { # pk, sk ; sets ITEM to the get-item JSON, or calls unreadable
+READ_ERROR=""
+read_item() { # pk, sk ; sets ITEM to the get-item JSON, or returns 1 with READ_ERROR set
   local out
   if ! out="$(aws "${AWS_TIMEOUTS[@]}" dynamodb get-item --table-name "$TABLE" --consistent-read \
     --key "$(jq -nc --arg pk "$1" --arg sk "$2" '{pk: {S: $pk}, sk: {S: $sk}}')" --output json 2>&1)"; then
-    unreadable "get-item $1 failed: $(echo "$out" | tr '\n' ' ')"
+    READ_ERROR="get-item $1 failed: $(echo "$out" | tr '\n' ' ')"
+    return 1
   fi
   # The real CLI prints nothing at all when the key has no item; that is "not found", not an error.
   [ -z "${out//[[:space:]]/}" ] && out='{}'
   if ! echo "$out" | jq -e 'type == "object" and ((has("Item") | not) or (.Item | type == "object"))' > /dev/null 2>&1; then
-    unreadable "unexpected get-item answer for $1"
+    READ_ERROR="unexpected get-item answer for $1"
+    return 1
   fi
   ITEM="$out"
 }
@@ -75,8 +78,8 @@ field() { echo "$ITEM" | jq -r --arg name "$1" '.Item[$name].S // empty'; }
 # in the same transaction as the HELD entry (whose sort key starts with the time), so a repeat cannot add a second one.
 record_held() { # reason
   local reason="$1" now_ms now_s items err
-  now_s="$(date +%s)"
-  now_ms="${now_s}000"
+  now_ms="$(jq -n 'now * 1000 | floor')"  # real milliseconds, so runs held in the same second keep their order
+  now_s=$((now_ms / 1000))
   items="$(jq -nc \
     --arg ms "$(printf '%013d' "$now_ms")" --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" \
     --arg attempt "$GITHUB_RUN_ATTEMPT" --arg job "$GITHUB_JOB" --arg stack "$STACK_NAME" \
@@ -107,40 +110,38 @@ record_held() { # reason
 
 export PROD_GATE_TABLE_NAME="$TABLE"
 
-read_item FREEZE CURRENT
-FREEZE_ITEM="$ITEM"
-read_item QUICKSILVER CURRENT
-QS_ITEM="$ITEM"
-
-# Freeze wins, even over the actor's own quicksilver.
-if [ "$(echo "$FREEZE_ITEM" | jq 'has("Item")')" = "true" ]; then
-  ITEM="$FREEZE_ITEM"
+# Freeze wins, even over the actor's own quicksilver. Enforced before the next read, so a failure there cannot undo it.
+read_item FREEZE CURRENT || unreadable "$READ_ERROR"
+if [ "$(echo "$ITEM" | jq 'has("Item")')" = "true" ]; then
   reason="$(field reason)"
   record_held freeze
   echo "::error::prod is frozen: ${reason:-no reason given}"
   finish held 1
 fi
 
-if [ "$(echo "$QS_ITEM" | jq 'has("Item")')" = "true" ]; then
-  ITEM="$QS_ITEM"
+read_item QUICKSILVER CURRENT || unreadable "$READ_ERROR"
+if [ "$(echo "$ITEM" | jq 'has("Item")')" = "true" ]; then
   holder="$(field holder_slack_user)"
   holder_name="$(field holder_name)"
   expires="$(echo "$ITEM" | jq -r '.Item.expires_at.N // empty')"
   if [ -z "$holder" ] || ! [[ "$expires" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
     unreadable "quicksilver item has no holder_slack_user or a bad expires_at"
   fi
-  expires="${expires%%.*}"
-  if [ "$expires" -gt "$(date +%s)" ]; then
+  # Compared in jq: bash integers overflow on a huge value, and dropping a fraction would end the hold early.
+  if [ "$(jq -n --arg expires "$expires" '($expires | tonumber) > now')" != "false" ]; then
     actor="$(printf '%s' "${GITHUB_ACTOR:-}" | tr '[:upper:]' '[:lower:]')"
     linked=""
     if [ -n "$actor" ]; then
-      read_item USER#github "$actor"
-      linked="$(field slack_user)"
+      if read_item USER#github "$actor"; then
+        linked="$(field slack_user)"
+      else
+        # The hold itself was read, so break-glass does not apply: an actor we cannot identify is not the holder.
+        echo "::warning::Could not check whether '$actor' holds quicksilver, so this deploy is held: $READ_ERROR"
+      fi
     fi
     if [ -z "$linked" ] || [ "$linked" != "$holder" ]; then
-      ITEM="$QS_ITEM"
-      eastern="$(TZ=America/New_York date -d "@$expires" '+%Y-%m-%d %H:%M %Z' 2>/dev/null \
-        || TZ=America/New_York date -r "$expires" '+%Y-%m-%d %H:%M %Z')"
+      eastern="$(TZ=America/New_York date -d "@${expires%%.*}" '+%Y-%m-%d %H:%M %Z' 2>/dev/null \
+        || TZ=America/New_York date -r "${expires%%.*}" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || echo "$expires (epoch seconds)")"
       record_held quicksilver
       echo "::error::prod is held by ${holder_name:-$holder} until $eastern"
       finish held 1

@@ -45,7 +45,7 @@ def fake_aws_fixture(tmp_path: Path) -> Path:
 
     FAKE_ACCOUNT / FAKE_STS_FAIL for sts; FAKE_FREEZE, FAKE_QUICKSILVER, FAKE_LINK for the get-item of that key (unset =
     no item); FAKE_DDB_FAIL makes every dynamodb get-item fail; FAKE_WRITE_FAIL makes the write fail; FAKE_BREAK_GLASS is
-    the SSM value (unset = parameter missing).
+    the SSM value, answered as JSON (unset = parameter missing). FAKE_FAIL_KEY makes the get-item of that pk fail.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -60,6 +60,7 @@ case "$*" in
     echo "$FAKE_ACCOUNT" ;;
   *"dynamodb get-item"*)
     [ -n "$FAKE_DDB_FAIL" ] && { echo "$FAKE_DDB_FAIL" >&2; exit 255; }
+    [ -n "$FAKE_FAIL_KEY" ] && case "$*" in *"\"$FAKE_FAIL_KEY\""*) echo "denied" >&2; exit 255 ;; esac
     case "$*" in
       *'"FREEZE"'*) echo "${FAKE_FREEZE:-$EMPTY}" ;;
       *'"QUICKSILVER"'*) echo "${FAKE_QUICKSILVER:-$EMPTY}" ;;
@@ -71,7 +72,7 @@ case "$*" in
     echo "{}" ;;
   *"ssm get-parameter"*)
     [ -z "${FAKE_BREAK_GLASS+x}" ] && { echo "ParameterNotFound" >&2; exit 254; }
-    echo "$FAKE_BREAK_GLASS" ;;
+    jq -n --arg value "$FAKE_BREAK_GLASS" '$value' ;;
   *) exit 8 ;;
 esac
 """
@@ -135,11 +136,11 @@ def test_freeze_wins_over_the_actors_own_quicksilver(tmp_path, fake_aws):
 
 
 def test_someone_elses_quicksilver_holds_the_deploy_with_eastern_time(tmp_path, fake_aws):
-    expires = 1798804800  # 2027-01-01 12:00 UTC = 07:00 EST
+    expires = 4102488000  # 2100-01-01 12:00 UTC = 07:00 EST; far off, since the gate compares it with the real clock
     qs = item(holder_slack_user="UOTHER", holder_name="Dana", expires_at=str(expires))
     result = run_gate(tmp_path, fake_aws, FAKE_QUICKSILVER=qs, FAKE_LINK=LINK_ME)
     assert (result["code"], result["outcome"]) == (1, "held")
-    assert "::error::prod is held by Dana until 2027-01-01 07:00 EST" in result["output"]
+    assert "::error::prod is held by Dana until 2100-01-01 07:00 EST" in result["output"]
     assert len(result["writes"]) == 1
     assert '"reason":{"S":"quicksilver"}' in result["writes"][0]
 
@@ -212,15 +213,46 @@ def test_unreadable_state_fails_closed_and_names_the_break_glass(tmp_path, fake_
     assert result["writes"] == []
 
 
-def test_a_failed_link_lookup_fails_closed(tmp_path, fake_aws):
-    """The state read fails after the freeze and quicksilver reads worked."""
-    wrapper = tmp_path / "wrap"
-    wrapper.mkdir()
-    real = fake_aws / "aws"
-    (wrapper / "aws").write_text(f'#!/bin/bash\ncase "$*" in *USER#github*) echo "denied" >&2; exit 255;; esac\nexec {real} "$@"\n')
-    (wrapper / "aws").chmod(0o755)
-    result = run_gate(tmp_path, wrapper, FAKE_QUICKSILVER=OWN_QS)
-    assert (result["code"], result["outcome"]) == (1, "error")
+@pytest.mark.parametrize("break_glass", ["on", "off"])
+def test_a_freeze_holds_and_is_recorded_even_if_the_quicksilver_read_would_fail(tmp_path, fake_aws, break_glass):
+    result = run_gate(tmp_path, fake_aws, FAKE_FREEZE=FREEZE, FAKE_FAIL_KEY="QUICKSILVER", FAKE_BREAK_GLASS=break_glass)
+    assert (result["code"], result["outcome"]) == (1, "held")
+    assert len(result["writes"]) == 1
+
+
+@pytest.mark.parametrize("break_glass", ["on", "off"])
+def test_a_failed_link_lookup_stays_held_even_with_break_glass(tmp_path, fake_aws, break_glass):
+    """The quicksilver was read, so it is enforced: an actor that cannot be identified is not the holder."""
+    result = run_gate(tmp_path, fake_aws, FAKE_QUICKSILVER=OWN_QS, FAKE_FAIL_KEY="USER#github", FAKE_BREAK_GLASS=break_glass)
+    assert (result["code"], result["outcome"]) == (1, "held")
+    assert "Could not check whether 'me-login' holds quicksilver" in result["output"]
+    assert len(result["writes"]) == 1
+
+
+def test_an_expiry_beyond_bash_integers_still_holds(tmp_path, fake_aws):
+    qs = item(holder_slack_user="UOTHER", holder_name="Dana", expires_at="99999999999999999999999")
+    result = run_gate(tmp_path, fake_aws, FAKE_QUICKSILVER=qs, FAKE_LINK=LINK_ME)
+    assert (result["code"], result["outcome"]) == (1, "held")
+    assert "prod is held by Dana until" in result["output"]
+
+
+def test_a_fractional_expiry_keeps_its_fraction():
+    comparison = next(line for line in GATE_SCRIPT.read_text().splitlines() if "tonumber) > now" in line)
+    program = re.search(r"'(.*)'", comparison)[1].replace("now", "1000.5")
+    for expires, active in (("1000.9", "true"), ("1000.2", "false")):
+        result = subprocess.run(["jq", "-n", "--arg", "expires", expires, program], capture_output=True, text=True, check=True)  # noqa: S603, S607
+        assert result.stdout.strip() == active
+
+
+def test_the_held_entry_is_keyed_by_real_milliseconds(tmp_path, fake_aws):
+    before = int(time.time() * 1000)
+    stamps = []
+    for _ in range(3):
+        write = run_gate(tmp_path, fake_aws, FAKE_FREEZE=FREEZE)["writes"][0]
+        stamps.append(int(re.search(r'"(\d{13})#catenaclearing/example#', write)[1]))
+        assert f'"held_at":{{"N":"{stamps[-1] // 1000}"}}' in write
+    assert before <= stamps[0] <= stamps[1] <= stamps[2] <= int(time.time() * 1000) + 1
+    assert any(stamp % 1000 for stamp in stamps)
 
 
 def test_break_glass_on_continues_with_a_loud_warning(tmp_path, fake_aws):
@@ -229,7 +261,7 @@ def test_break_glass_on_continues_with_a_loud_warning(tmp_path, fake_aws):
     assert "::warning::PROD GATE BREAK-GLASS IS ON" in result["output"]
 
 
-@pytest.mark.parametrize("value", ["off", "ON", "on ", "true", ""])
+@pytest.mark.parametrize("value", ["off", "ON", "on ", "on\n", "true", ""])
 def test_any_other_break_glass_value_stays_closed(tmp_path, fake_aws, value):
     result = run_gate(tmp_path, fake_aws, FAKE_DDB_FAIL="boom", FAKE_BREAK_GLASS=value)
     assert (result["code"], result["outcome"]) == (1, "error")
@@ -285,6 +317,12 @@ def test_the_gate_runs_after_credentials_and_before_the_guard_and_the_deploy():
         position("CDK Deploy"),
     ]
     assert order == sorted(order)
+
+
+def test_the_gate_runs_before_anything_is_installed():
+    """A failed install must not keep a held run from being recorded for the re-run."""
+    for name in ("Set up pnpm", "Install Node dependencies", "Set Up Environment and load Cached Dependencies"):
+        assert position("prod-gate") < position(name)
 
 
 def test_the_gate_can_fail_the_job():
