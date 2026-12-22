@@ -123,17 +123,18 @@ runs right after the AWS credentials, before anything is installed or built, and
 
 1. prod is **frozen**: `prod is frozen: <reason>`. A freeze wins, even over the actor's own quicksilver.
 2. **quicksilver** is active and held by someone else: `prod is held by <name> until <US Eastern time>`. The Slack user
-   linked to `github.actor` (not `triggering_actor`, so a bot re-run is judged as the original author) must be the
-   holder; an actor with no link counts as someone else. An expired quicksilver is ignored.
+   linked to `github.actor` must be the holder and, when someone else re-runs the workflow, so must the one linked to
+   `github.triggering_actor`; a login with no link counts as someone else. An expired quicksilver is ignored.
 
 Either way it writes a held-run entry and sets the step output `outcome` (`skipped`, `allowed`, `held` or `error`)
 before exiting, so a later `if: always()` step in the same composite can read `steps.prod-gate.outputs.outcome`. There
-is no composite-level `outputs` block. In any other account, or when the account can't be looked up, it outputs
-`skipped`, makes no table calls and never fails. It is meant to fail the job, so it has no `continue-on-error`.
+is no composite-level `outputs` block. In any other account it outputs `skipped` and makes no table calls. It is meant
+to fail the job, so it has no `continue-on-error`.
 
 It **fails closed**: if the state can't be read (CLI error, timeout, missing table, unexpected item shape), prod
-deploys stop with outcome `error`, unless the break-glass is on. Every `aws` call has 3 s connect / 5 s read timeouts and
-2 attempts.
+deploys stop with outcome `error`, unless the break-glass is on. A failed account lookup does the same, since it could be
+production, so an STS failure also stops deploys to development and other accounts. Every `aws` call has 3 s connect /
+5 s read timeouts and 2 attempts.
 
 Only `deploy-cdk` has this gate. `deploy-cdk-static-site` does not: today only this repo's dummy development stack uses
 it, so add the gate there before using it for a production stack.
@@ -160,11 +161,11 @@ parameter. If the write fails after the decision, the job still fails as held, w
 ### Break-glass
 
 SSM parameter `/platform/prod-gate/break-glass` in the production account (in `aws_region`). It is read only after a
-table read fails. If its value is exactly `on`, the deploy continues with a loud `::warning::` (outcome `allowed`); a
-missing, unreadable or any other value (`off`, `ON`, ...) stays closed. It does not override a freeze or quicksilver that
-was read successfully: when quicksilver is active but the actor's GitHub link can't be read, the deploy is held and
-recorded, whatever the break-glass says. Who can set it is IAM in PLAT-935 (admins only). Turn it off again by setting
-the value to `off` (or deleting the parameter) once the table is back.
+table read or the account lookup fails. If its value is exactly `on`, the deploy continues with a loud `::warning::`
+(outcome `allowed`); a missing, unreadable or any other value (`off`, `ON`, ...) stays closed. It does not override a
+freeze or quicksilver that was read successfully: when quicksilver is active but the GitHub link of the actor or of
+whoever re-ran it can't be read, the deploy is held and recorded, whatever the break-glass says. Who can set it is IAM in
+PLAT-935 (admins only). Turn it off again by setting the value to `off` (or deleting the parameter) once the table is back.
 
 ### Rollout
 

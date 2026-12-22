@@ -45,7 +45,8 @@ def fake_aws_fixture(tmp_path: Path) -> Path:
 
     FAKE_ACCOUNT / FAKE_STS_FAIL for sts; FAKE_FREEZE, FAKE_QUICKSILVER, FAKE_LINK for the get-item of that key (unset =
     no item); FAKE_DDB_FAIL makes every dynamodb get-item fail; FAKE_WRITE_FAIL makes the write fail; FAKE_BREAK_GLASS is
-    the SSM value, answered as JSON (unset = parameter missing). FAKE_FAIL_KEY makes the get-item of that pk fail.
+    the SSM value, answered as JSON (unset = parameter missing). FAKE_FAIL_KEY makes the get-item of that pk or sk fail.
+    FAKE_LINK_OTHER is the link of the login "other-login"; FAKE_WARNING is printed to stderr by every call.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -53,6 +54,7 @@ def fake_aws_fixture(tmp_path: Path) -> Path:
     aws.write_text(
         r"""#!/bin/bash
 echo "$*" >> "$AWS_LOG"
+[ -n "$FAKE_WARNING" ] && echo "$FAKE_WARNING" >&2
 EMPTY=''  # the real CLI prints nothing for a key with no item
 case "$*" in
   *"sts get-caller-identity"*)
@@ -64,6 +66,7 @@ case "$*" in
     case "$*" in
       *'"FREEZE"'*) echo "${FAKE_FREEZE:-$EMPTY}" ;;
       *'"QUICKSILVER"'*) echo "${FAKE_QUICKSILVER:-$EMPTY}" ;;
+      *'"USER#github"'*'"other-login"'*) echo "${FAKE_LINK_OTHER:-$EMPTY}" ;;
       *'"USER#github"'*) echo "${FAKE_LINK:-$EMPTY}" ;;
       *) exit 9 ;;
     esac ;;
@@ -162,6 +165,41 @@ def test_the_quicksilver_holder_is_allowed(tmp_path, fake_aws):
     assert result["writes"] == []
 
 
+def test_someone_else_re_running_the_holders_deploy_is_held_and_recorded(tmp_path, fake_aws):
+    """github.actor stays the holder on a re-run, so the person who re-ran it is checked too."""
+    result = run_gate(
+        tmp_path, fake_aws, FAKE_QUICKSILVER=OWN_QS, FAKE_LINK=LINK_ME,
+        FAKE_LINK_OTHER=item(slack_user="UOTHER"), GITHUB_TRIGGERING_ACTOR="Other-Login",
+    )  # fmt: skip
+    assert (result["code"], result["outcome"]) == (1, "held")
+    assert "prod is held by Me until" in result["output"]
+    assert len(result["writes"]) == 1
+    assert '"actor":{"S":"Me-Login"}' in result["writes"][0]
+
+
+def test_the_holder_re_running_someone_elses_deploy_is_held(tmp_path, fake_aws):
+    result = run_gate(
+        tmp_path, fake_aws, FAKE_QUICKSILVER=OWN_QS, FAKE_LINK=LINK_ME, FAKE_LINK_OTHER=item(slack_user="UOTHER"),
+        GITHUB_ACTOR="Other-Login", GITHUB_TRIGGERING_ACTOR="Me-Login",
+    )  # fmt: skip
+    assert (result["code"], result["outcome"]) == (1, "held")
+
+
+@pytest.mark.parametrize("triggering_actor", ["Me-Login", "me-LOGIN", ""], ids=["same", "other-case", "blank"])
+def test_the_holder_re_running_their_own_deploy_is_allowed(tmp_path, fake_aws, triggering_actor):
+    result = run_gate(tmp_path, fake_aws, FAKE_QUICKSILVER=OWN_QS, FAKE_LINK=LINK_ME, GITHUB_TRIGGERING_ACTOR=triggering_actor)
+    assert (result["code"], result["outcome"]) == (0, "allowed")
+    assert len([call for call in result["calls"] if "USER#github" in call]) == 1
+
+
+def test_a_second_login_of_the_holder_may_re_run_the_deploy(tmp_path, fake_aws):
+    result = run_gate(
+        tmp_path, fake_aws, FAKE_QUICKSILVER=OWN_QS, FAKE_LINK=LINK_ME, FAKE_LINK_OTHER=LINK_ME,
+        GITHUB_TRIGGERING_ACTOR="Other-Login",
+    )  # fmt: skip
+    assert (result["code"], result["outcome"]) == (0, "allowed")
+
+
 def test_an_expired_quicksilver_is_ignored(tmp_path, fake_aws):
     result = run_gate(tmp_path, fake_aws, FAKE_QUICKSILVER=EXPIRED_QS)
     assert (result["code"], result["outcome"]) == (0, "allowed")
@@ -229,6 +267,35 @@ def test_a_failed_link_lookup_stays_held_even_with_break_glass(tmp_path, fake_aw
     assert len(result["writes"]) == 1
 
 
+@pytest.mark.parametrize("break_glass", ["on", "off"])
+def test_a_failed_link_lookup_of_the_triggering_actor_stays_held(tmp_path, fake_aws, break_glass):
+    result = run_gate(
+        tmp_path, fake_aws, FAKE_QUICKSILVER=OWN_QS, FAKE_LINK=LINK_ME, FAKE_FAIL_KEY="other-login",
+        FAKE_BREAK_GLASS=break_glass, GITHUB_TRIGGERING_ACTOR="Other-Login",
+    )  # fmt: skip
+    assert (result["code"], result["outcome"]) == (1, "held")
+    assert "Could not check whether 'other-login' holds quicksilver" in result["output"]
+    assert len(result["writes"]) == 1
+
+
+@pytest.mark.parametrize("tmpdir", ["exists", "missing"])
+def test_a_cli_warning_on_a_successful_read_is_ignored(tmp_path, fake_aws, tmpdir):
+    """Also without a usable temp dir, where stderr is discarded. The temp file never outlives the gate."""
+    temp = tmp_path / "temp"
+    if tmpdir == "exists":
+        temp.mkdir()
+    mktemp = fake_aws / "mktemp"  # macOS mktemp falls back to another directory, so make it honour TMPDIR
+    mktemp.write_text('#!/bin/bash\nf="$TMPDIR/err.$$"\n: > "$f" && echo "$f"\n')
+    mktemp.chmod(0o755)
+    state = {"FAKE_WARNING": "UserWarning: old Python", "TMPDIR": str(temp), "FAKE_QUICKSILVER": OWN_QS}
+    result = run_gate(tmp_path, fake_aws, FAKE_LINK=LINK_ME, **state)
+    assert (result["code"], result["outcome"]) == (0, "allowed")
+    failed = run_gate(tmp_path, fake_aws, FAKE_DDB_FAIL="boom", **state)
+    assert (failed["code"], failed["outcome"]) == (1, "error")
+    assert ("boom" in failed["output"]) == (tmpdir == "exists")
+    assert not temp.exists() or list(temp.iterdir()) == []
+
+
 def test_an_expiry_beyond_bash_integers_still_holds(tmp_path, fake_aws):
     qs = item(holder_slack_user="UOTHER", holder_name="Dana", expires_at="99999999999999999999999")
     result = run_gate(tmp_path, fake_aws, FAKE_QUICKSILVER=qs, FAKE_LINK=LINK_ME)
@@ -272,7 +339,7 @@ def test_a_missing_break_glass_parameter_stays_closed(tmp_path, fake_aws):
     assert (result["code"], result["outcome"]) == (1, "error")
 
 
-def test_the_break_glass_is_read_only_after_a_table_read_fails(tmp_path, fake_aws):
+def test_the_break_glass_is_read_only_after_a_read_fails(tmp_path, fake_aws):
     result = run_gate(tmp_path, fake_aws, FAKE_FREEZE=FREEZE, FAKE_BREAK_GLASS="on")
     assert result["outcome"] == "held"
     assert not any("ssm" in call for call in result["calls"])
@@ -293,14 +360,31 @@ def test_other_accounts_are_skipped_without_table_calls(tmp_path, fake_aws, acco
     assert all("sts get-caller-identity" in call for call in result["calls"])
 
 
-def test_a_failed_account_lookup_is_skipped_without_table_calls(tmp_path, fake_aws):
-    result = run_gate(tmp_path, fake_aws, FAKE_STS_FAIL="1", FAKE_FREEZE=FREEZE)
-    assert (result["code"], result["outcome"]) == (0, "skipped")
-    assert len(result["calls"]) == 1
+@pytest.mark.parametrize("prod_account", [PROD, ""], ids=["prod-account", "blank-prod-account"])
+@pytest.mark.parametrize(
+    ("lookup", "error"),
+    [({"FAKE_STS_FAIL": "1"}, "sts boom"), ({"FAKE_ACCOUNT": ""}, "returned no account")],
+    ids=["failed", "empty"],
+)
+def test_an_unknown_account_fails_closed_without_table_calls(tmp_path, fake_aws, lookup, error, prod_account):
+    """It could be production, so only a different account that was actually read is skipped."""
+    result = run_gate(tmp_path, fake_aws, FAKE_FREEZE=FREEZE, PROD_ACCOUNT_ID=prod_account, **lookup)
+    assert (result["code"], result["outcome"]) == (1, "error")
+    assert "could not read the AWS account" in result["output"]
+    assert error in result["output"]
+    assert TABLE not in result["output"]
+    assert not any("dynamodb" in call for call in result["calls"])
 
 
-def test_a_blank_prod_account_never_matches_a_failed_lookup(tmp_path, fake_aws):
-    result = run_gate(tmp_path, fake_aws, PROD_ACCOUNT_ID="", FAKE_STS_FAIL="1", FAKE_FREEZE=FREEZE)
+@pytest.mark.parametrize(("break_glass", "expected"), [("on", (0, "allowed")), ("off", (1, "error"))])
+def test_break_glass_applies_to_a_failed_account_lookup(tmp_path, fake_aws, break_glass, expected):
+    result = run_gate(tmp_path, fake_aws, FAKE_STS_FAIL="1", FAKE_BREAK_GLASS=break_glass)
+    assert (result["code"], result["outcome"]) == expected
+    assert ("PROD GATE BREAK-GLASS IS ON: could not read the AWS account" in result["output"]) == (break_glass == "on")
+
+
+def test_a_blank_prod_account_is_skipped_once_the_account_was_read(tmp_path, fake_aws):
+    result = run_gate(tmp_path, fake_aws, PROD_ACCOUNT_ID="", FAKE_FREEZE=FREEZE)
     assert (result["code"], result["outcome"]) == (0, "skipped")
 
 
@@ -336,7 +420,7 @@ def test_nothing_is_interpolated_into_run():
     assert GATE_STEP["env"]["PROD_ACCOUNT_ID"] == "${{ inputs.prod_account_id }}"
     assert GATE_STEP["env"]["PROD_GATE_TABLE_NAME"] == "${{ inputs.prod_gate_table_name }}"
     assert GATE_STEP["env"]["GITHUB_ACTOR"] == "${{ github.actor }}"
-    assert "triggering_actor" not in json.dumps(GATE_STEP)
+    assert GATE_STEP["env"]["GITHUB_TRIGGERING_ACTOR"] == "${{ github.triggering_actor }}"
 
 
 def test_the_prod_account_default_is_production():

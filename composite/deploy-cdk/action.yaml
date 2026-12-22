@@ -134,8 +134,8 @@ runs:
 
     # Prod gate (PLAT-936): in the production account only, stops the deploy while prod is frozen or held by someone
     # else's quicksilver, before anything is installed or built, so a failed install can't keep a held run from being
-    # recorded. No continue-on-error: it fails the job, and fails closed when the state cannot be read. It judges
-    # github.actor (not triggering_actor), so a bot re-run counts as the original author.
+    # recorded. No continue-on-error: it fails the job, and fails closed when the state or the account cannot be read.
+    # Quicksilver checks github.actor and, on someone else's re-run, github.triggering_actor.
     - name: Check the prod deploy gate
       id: prod-gate
       shell: bash
@@ -146,6 +146,7 @@ runs:
         PROD_GATE_TABLE_NAME: ${{ inputs.prod_gate_table_name }}
         STACK_NAME: ${{ inputs.stack_name }}
         GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         GITHUB_REPOSITORY: ${{ github.repository }}
         GITHUB_RUN_ID: ${{ github.run_id }}
         GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
