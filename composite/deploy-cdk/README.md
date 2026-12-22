@@ -180,7 +180,7 @@ passed does not stop a deploy already past it.
 
 ## Deploy outcome posts to Slack (PLAT-934)
 
-The last step, `deploy-outcome` (`if: always()`, `continue-on-error`, a 2 minute timeout), posts how the deploy ended to
+The last step, `deploy-outcome` (`if: always()`, `continue-on-error`, stopped after 60 seconds), posts how the deploy ended to
 Slack. The script `deploy-outcome.sh` always exits 0 and logs a one-line reason whenever it does not post (blank
 setting, unknown account, no token, Slack error, curl timeout, missing `jq` or `curl`). A step recorded at the start
 (`deploy-start`) supplies the duration. Messages are standalone (not threaded) and read as deploy outcomes: repo, stack,
@@ -193,11 +193,11 @@ setting post nothing and make no Slack call.
 
 **Outcomes**: `success`, `failure`, `cancelled`, `held` (`steps.prod-gate.outputs.outcome == 'held'`, wins over failure)
 and `blocked` (the `dev-lock-blocked` step ran: dev is locked). Without a `prod-gate` step the output is empty and the
-normal outcome applies. `failure` is the composite's `failure()`; whether it also reflects caller-job steps that ran
-before `deploy-cdk` is not verified.
+normal outcome applies. `failure` is `github.action_status == 'failure'`, which covers this composite's own steps
+only, not caller-job steps that ran before `deploy-cdk`.
 
 **Mentions**: success, cancelled, held and blocked mention nobody. A failure mentions `<!here>`, plus
-`<!subteam^ID>` in prod only. With a blank `deploy_notify_oncall_subteam` the prod failure posts with `<!here>` only,
+`<!subteam^ID>` in prod only. With a blank `deploy_notify_oncall_subteam`, or one that is not a user group ID (`S...`), the prod failure posts with `<!here>` only,
 and logs a warning.
 
 **Which dev deploys post**: failures always. Success, cancelled, held and blocked only for pushes to `main`; a dev PR

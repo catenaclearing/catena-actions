@@ -53,8 +53,7 @@ def test_the_outcome_step_is_last_and_cannot_fail_or_be_skipped():
 
 
 def test_the_outcome_step_has_a_short_timeout_and_runs_the_script_next_to_the_action():
-    assert 0 < OUTCOME_STEP["timeout-minutes"] <= 5
-    assert OUTCOME_STEP["run"] == '"$ACTION_PATH/deploy-outcome.sh"'
+    assert OUTCOME_STEP["run"].startswith('timeout --kill-after=5 60 "$ACTION_PATH/deploy-outcome.sh" || echo ')
     assert OUTCOME_STEP["env"]["ACTION_PATH"] == "${{ github.action_path }}"
     assert os.access(SCRIPT, os.X_OK)
     assert SCRIPT.read_text().startswith("#!/bin/bash\n")
@@ -64,9 +63,33 @@ def test_the_outcome_step_reads_the_prod_gate_outcome_and_the_dev_lock_block():
     env = OUTCOME_STEP["env"]
     assert env["PROD_GATE_OUTCOME"] == "${{ steps.prod-gate.outputs.outcome }}"
     assert env["DEV_LOCK_BLOCKED_OUTCOME"] == "${{ steps.dev-lock-blocked.outcome }}"
-    assert env["IS_FAILURE"] == "${{ failure() }}"
-    assert env["IS_CANCELLED"] == "${{ cancelled() }}"
+    assert env["IS_FAILURE"] == "${{ github.action_status == 'failure' }}"
+    assert env["IS_CANCELLED"] == "${{ job.status == 'cancelled' }}"
     assert env["START_EPOCH"] == "${{ steps.deploy-start.outputs.epoch }}"
+
+
+def test_every_step_uses_only_what_the_runner_accepts_in_a_composite():
+    """One unknown key, or a status function outside `if`, and the runner refuses to load the action: every deploy fails.
+
+    From action_yaml.json in actions/runner (run-step, uses-step, step-env).
+    """
+    common = {"name", "id", "if", "env", "continue-on-error"}
+    for item in STEPS:
+        allowed = common | ({"run", "shell", "working-directory"} if "run" in item else {"uses", "with"})
+        assert set(item) <= allowed, item.get("name")
+        rest = json.dumps({key: value for key, value in item.items() if key not in {"if", "run"}})
+        assert not re.search(r"\$\{\{[^}]*\b(always|cancelled|failure|success)\(\)", rest), item.get("name")
+
+
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="GNU timeout is not installed")
+def test_a_hung_script_is_stopped_without_failing_the_step(tmp_path):
+    (tmp_path / "deploy-outcome.sh").write_text("#!/bin/bash\nsleep 30\n")
+    (tmp_path / "deploy-outcome.sh").chmod(0o755)
+    command = OUTCOME_STEP["run"].replace(" 60 ", " 1 ")
+    env = {"PATH": os.environ["PATH"], "ACTION_PATH": str(tmp_path)}
+    result = subprocess.run(["/bin/bash", "-e", "-c", command], env=env, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
+    assert result.returncode == 0
+    assert "stopped, exit code 124" in result.stdout
 
 
 def test_no_expression_is_inside_the_script_that_runs():
@@ -293,8 +316,10 @@ def test_a_prod_failure_without_a_subteam_posts_with_here_only_and_warns(tmp_pat
     assert "::warning::" in result.output
 
 
-def test_a_malformed_subteam_id_is_not_put_in_the_message(tmp_path, fakes):
-    result = prod(tmp_path, fakes, IS_FAILURE="true", ONCALL_SUBTEAM="S1> <!channel")
+@pytest.mark.parametrize("subteam", ["S1> <!channel", "U0PERSON1", "C0CHANNEL", "oncall", "s0oncall1"])
+def test_a_malformed_subteam_id_is_not_put_in_the_message(tmp_path, fakes, subteam):
+    result = prod(tmp_path, fakes, IS_FAILURE="true", ONCALL_SUBTEAM=subteam)
+    assert "::warning::" in result.output
     assert "<!channel" not in result.text
     assert "subteam" not in result.text
 
@@ -391,6 +416,13 @@ def test_a_message_is_valid_json_with_awkward_characters(tmp_path, fakes):
 
 
 # the token
+
+
+def test_every_aws_call_is_bounded(tmp_path, fakes):
+    calls = prod(tmp_path, fakes).aws_log.splitlines()
+    assert [call.split()[0] for call in calls] == ["sts", "secretsmanager"]
+    assert all("--cli-connect-timeout 3 --cli-read-timeout 5" in call for call in calls)
+    assert "export AWS_MAX_ATTEMPTS=2" in SCRIPT.read_text()
 
 
 def test_the_token_is_read_from_secrets_manager_with_the_configured_secret_id(tmp_path, fakes):

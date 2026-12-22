@@ -489,14 +489,14 @@ runs:
         LANGUAGE: ${{ inputs.language }}
 
     # Deploy outcome (PLAT-934): always last, and can never fail the job (the script exits 0, continue-on-error and the
-    # timeout are the extra nets). Posts to Slack in the dev and prod accounts only; the script decides and says why.
+    # timeout are the extra nets; a composite step has no timeout-minutes, so the shell enforces it). Posts to Slack in
+    # the dev and prod accounts only; the script decides and says why.
     - name: Post the deploy outcome to Slack
       id: deploy-outcome
       if: always()
       continue-on-error: true
-      timeout-minutes: 2
       shell: bash
-      run: '"$ACTION_PATH/deploy-outcome.sh"'
+      run: 'timeout --kill-after=5 60 "$ACTION_PATH/deploy-outcome.sh" || echo "deploy outcome: stopped, exit code $?"'
       env:
         ACTION_PATH: ${{ github.action_path }}
         DEV_LOCK_ACCOUNT_ID: ${{ inputs.dev_lock_account_id }}
@@ -509,8 +509,9 @@ runs:
         START_EPOCH: ${{ steps.deploy-start.outputs.epoch }}
         PROD_GATE_OUTCOME: ${{ steps.prod-gate.outputs.outcome }}
         DEV_LOCK_BLOCKED_OUTCOME: ${{ steps.dev-lock-blocked.outcome }}
-        IS_CANCELLED: ${{ cancelled() }}
-        IS_FAILURE: ${{ failure() }}
+        # The status functions only work in `if`. action_status is what failure() reads inside a composite.
+        IS_CANCELLED: ${{ job.status == 'cancelled' }}
+        IS_FAILURE: ${{ github.action_status == 'failure' }}
         REF_NAME: ${{ github.head_ref || github.ref_name }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         GITHUB_ACTOR: ${{ github.actor }}

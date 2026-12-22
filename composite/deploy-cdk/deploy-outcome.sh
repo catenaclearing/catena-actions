@@ -7,6 +7,11 @@
 # runtime; it is masked, and only ever travels to curl on stdin, never in argv, logs or GITHUB_OUTPUT.
 set +e
 
+# Bound every AWS call, as prod-gate.sh does (2 attempts x 3 s connect / 5 s read).
+export AWS_MAX_ATTEMPTS=2
+export AWS_RETRY_MODE=standard
+AWS_TIMEOUTS=(--cli-connect-timeout 3 --cli-read-timeout 5)
+
 log() { echo "deploy outcome: $*"; }
 
 # Slack mrkdwn treats & < > as markup, so user-controlled text must not carry them raw.
@@ -56,7 +61,7 @@ main() {
     return
   fi
 
-  account="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)"
+  account="$(aws sts get-caller-identity --query Account --output text "${AWS_TIMEOUTS[@]}" 2>/dev/null)"
   account="$(trim "$account")"
   if [ -z "$account" ]; then
     log "not posting, could not tell which AWS account these credentials belong to"
@@ -106,7 +111,7 @@ main() {
     mention="<!here>"
     if [ "$env_name" = prod ]; then
       subteam="$(trim "$ONCALL_SUBTEAM")"
-      if [[ "$subteam" =~ ^[A-Za-z0-9]+$ ]]; then
+      if [[ "$subteam" =~ ^S[A-Z0-9]+$ ]]; then
         mention="$mention <!subteam^${subteam}>"
       else
         log "::warning::deploy_notify_oncall_subteam is blank or invalid, posting the prod failure without the on-call group"
@@ -132,7 +137,7 @@ main() {
   text+="<${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT:-1}|View the run>"
 
   token="$(aws secretsmanager get-secret-value --secret-id "$TOKEN_SECRET" --query SecretString --output text \
-    --cli-connect-timeout 5 --cli-read-timeout 10 2>/dev/null)"
+    "${AWS_TIMEOUTS[@]}" 2>/dev/null)"
   token="$(trim "$token")"
   if [ -z "$token" ] || [ "$token" = "None" ]; then
     log "not posting, could not read the Slack token from Secrets Manager (missing secret or access denied)"
