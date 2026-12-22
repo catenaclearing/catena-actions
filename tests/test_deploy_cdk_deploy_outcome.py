@@ -40,6 +40,12 @@ SUBTEAM = "S0ONCALL1"
 ACTION = yaml.safe_load((ACTION_DIR / "action.yaml").read_text())
 STEPS = ACTION["runs"]["steps"]
 OUTCOME_STEP = STEPS[-1]
+CREDENTIALS_STEP = STEPS[-2]
+AWS_KEYS = {
+    "AWS_ACCESS_KEY_ID": "aws-access-key-id",
+    "AWS_SECRET_ACCESS_KEY": "aws-secret-access-key",
+    "AWS_SESSION_TOKEN": "aws-session-token",
+}
 
 
 # --- the composite: where the step sits and how it is wired ---------------------------------------------------------
@@ -66,6 +72,43 @@ def test_the_outcome_step_reads_the_prod_gate_outcome_and_the_dev_lock_block():
     assert env["IS_FAILURE"] == "${{ github.action_status == 'failure' }}"
     assert env["IS_CANCELLED"] == "${{ job.status == 'cancelled' }}"
     assert env["START_EPOCH"] == "${{ steps.deploy-start.outputs.epoch }}"
+
+
+def test_the_outcome_credentials_step_runs_just_before_and_cannot_fail_or_stall_the_deploy():
+    assert CREDENTIALS_STEP["id"] == "deploy-outcome-credentials"
+    assert CREDENTIALS_STEP["if"] == "always()"
+    assert CREDENTIALS_STEP["continue-on-error"] is True
+    assert CREDENTIALS_STEP["with"]["retry-max-attempts"] == 3
+    assert CREDENTIALS_STEP["with"]["action-timeout-s"] == 30
+
+
+def test_the_outcome_credentials_are_the_deploy_role_through_oidc_and_reach_only_the_outcome_step():
+    """With credentials left by an earlier step and no OIDC token, the action would assume the role with those."""
+    deploy = next(item for item in STEPS if item.get("name") == "Configure AWS credentials")
+    assert CREDENTIALS_STEP["uses"] == deploy["uses"]
+    assert deploy["with"].items() <= CREDENTIALS_STEP["with"].items()
+    assert CREDENTIALS_STEP["env"] == dict.fromkeys(AWS_KEYS, "")
+    assert CREDENTIALS_STEP["with"]["role-chaining"] is False
+    assert "aws-access-key-id" not in CREDENTIALS_STEP["with"]
+    assert CREDENTIALS_STEP["with"]["output-credentials"] is True
+    assert CREDENTIALS_STEP["with"]["output-env-credentials"] is False
+    assert [item["id"] for item in STEPS if "steps.deploy-outcome-credentials" in json.dumps(item)] == ["deploy-outcome"]
+    env = OUTCOME_STEP["env"]
+    assert env["CREDENTIALS_OUTCOME"] == "${{ steps.deploy-outcome-credentials.outcome }}"
+    assert env["AWS_REGION"] == "${{ inputs.aws_region }}"
+    for variable, output in AWS_KEYS.items():
+        assert env[variable] == f"${{{{ steps.deploy-outcome-credentials.outputs.{output} }}}}"
+
+
+def test_the_outcome_credentials_can_only_read_the_token_secret():
+    policy = json.loads(CREDENTIALS_STEP["with"]["inline-session-policy"])
+    assert policy["Statement"] == [
+        {
+            "Effect": "Allow",
+            "Action": "secretsmanager:GetSecretValue",
+            "Resource": "arn:aws:secretsmanager:*:*:secret:${{ inputs.deploy_notify_token_secret }}-*",
+        }
+    ]
 
 
 def test_every_step_uses_only_what_the_runner_accepts_in_a_composite():
@@ -131,6 +174,7 @@ def fakes_fixture(tmp_path: Path) -> Path:
     aws.write_text(
         "#!/bin/sh\n"
         'echo "$*" >> "$AWS_LOG"\n'
+        'echo "$AWS_ACCESS_KEY_ID $AWS_SECRET_ACCESS_KEY $AWS_SESSION_TOKEN ${AWS_PROFILE-none}" >> "$AWS_LOG.keys"\n'
         'case "$1" in\n'
         "  sts)\n"
         '    [ -n "$FAKE_AWS_FAIL" ] && { echo boom >&2; exit 255; }\n'
@@ -188,6 +232,10 @@ def run_script(tmp_path: Path, fakes: Path, path: str | None = None, **overrides
         "CURL_BODY": str(tmp_path / "curl.body"),
         "FAKE_AWS_ACCOUNT": PROD,
         "FAKE_TOKEN": TOKEN,
+        "CREDENTIALS_OUTCOME": "success",
+        "AWS_ACCESS_KEY_ID": "own-id",
+        "AWS_SECRET_ACCESS_KEY": "own-secret",
+        "AWS_SESSION_TOKEN": "own-token",
         "DEV_LOCK_ACCOUNT_ID": DEV,
         "PROD_ACCOUNT_ID": PROD,
         "CHANNEL_DEV": DEV_CHANNEL,
@@ -259,6 +307,34 @@ def test_other_accounts_post_nothing_and_make_no_slack_call(tmp_path, fakes, acc
     assert (result.code, result.posted, result.curl_log) == (0, False, "")
     assert "neither the development nor the production account" in result.output
     assert "secretsmanager" not in result.aws_log
+
+
+def with_leftover_credentials(outcome: str, outputs: dict[str, str]) -> dict[str, str]:
+    """What the script sees when an earlier step left credentials in the job: the step's own env wins over them."""
+    leftover = {**{name: f"leftover-{name}" for name in AWS_KEYS}, "AWS_PROFILE": "leftover"}
+    values = {f"${{{{ steps.deploy-outcome-credentials.outputs.{name} }}}}": outputs.get(name, "") for name in AWS_KEYS.values()}
+    values["${{ steps.deploy-outcome-credentials.outcome }}"] = outcome
+    return leftover | {name: values[value] for name, value in OUTCOME_STEP["env"].items() if value in values}
+
+
+OWN = {"aws-access-key-id": "step-id", "aws-secret-access-key": "step-secret", "aws-session-token": "step-token"}
+
+
+@pytest.mark.parametrize(
+    ("outcome", "outputs"),
+    [("failure", {}), ("cancelled", {}), ("failure", OWN), ("", {}), *(("success", {**OWN, name: ""}) for name in OWN)],
+    ids=["failed", "cancelled", "failed-with-outputs", "never-ran", "no-key", "no-secret", "no-token"],
+)
+def test_without_its_own_credentials_it_makes_no_aws_call_and_says_why(tmp_path, fakes, outcome, outputs):
+    result = prod(tmp_path, fakes, IS_FAILURE="true", **with_leftover_credentials(outcome, outputs))
+    assert (result.code, result.posted, result.curl_log, result.aws_log) == (0, False, "", "")
+    assert f"no AWS credentials for the post (credentials step: {outcome or 'did not run'})" in result.output
+
+
+def test_its_own_credentials_are_used_when_an_earlier_step_left_others(tmp_path, fakes):
+    result = prod(tmp_path, fakes, IS_FAILURE="true", **with_leftover_credentials("success", OWN))
+    assert result.posted
+    assert set((tmp_path / "aws.log.keys").read_text().splitlines()) == {"step-id step-secret step-token none"}
 
 
 def test_a_failed_account_lookup_posts_nothing(tmp_path, fakes):

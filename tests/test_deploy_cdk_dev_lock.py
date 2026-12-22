@@ -225,6 +225,7 @@ def test_the_lock_is_taken_after_credentials_and_before_anything_is_deployed():
         position("dev-lock-blocked"),
         position("Guard against overwriting another service's stack"),
         position("CDK Deploy"),
+        position("deploy-outcome-credentials"),
         position("deploy-outcome"),
     ]
     assert order == sorted(order)

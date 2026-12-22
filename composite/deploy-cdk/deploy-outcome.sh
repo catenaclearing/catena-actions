@@ -61,6 +61,14 @@ main() {
     return
   fi
 
+  # Only this step's own credentials: with a blank value the CLI would look for others (a profile, the instance role).
+  if [ "$CREDENTIALS_OUTCOME" != "success" ] || [ -z "$(trim "$AWS_ACCESS_KEY_ID")" ] \
+    || [ -z "$(trim "$AWS_SECRET_ACCESS_KEY")" ] || [ -z "$(trim "$AWS_SESSION_TOKEN")" ]; then
+    log "not posting, no AWS credentials for the post (credentials step: ${CREDENTIALS_OUTCOME:-did not run})"
+    return
+  fi
+  unset AWS_PROFILE AWS_DEFAULT_PROFILE
+
   account="$(aws sts get-caller-identity --query Account --output text "${AWS_TIMEOUTS[@]}" 2>/dev/null)"
   account="$(trim "$account")"
   if [ -z "$account" ]; then

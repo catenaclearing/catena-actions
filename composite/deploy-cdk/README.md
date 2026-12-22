@@ -182,7 +182,7 @@ passed does not stop a deploy already past it.
 
 The last step, `deploy-outcome` (`if: always()`, `continue-on-error`, stopped after 60 seconds), posts how the deploy ended to
 Slack. The script `deploy-outcome.sh` always exits 0 and logs a one-line reason whenever it does not post (blank
-setting, unknown account, no token, Slack error, curl timeout, missing `jq` or `curl`). A step recorded at the start
+setting, no credentials, unknown account, no token, Slack error, curl timeout, missing `jq` or `curl`). A step recorded at the start
 (`deploy-start`) supplies the duration. Messages are standalone (not threaded) and read as deploy outcomes: repo, stack,
 environment, ref, PR number when there is one, the actor as a plain GitHub login (no Slack mention), short SHA, duration
 and the run link (with the attempt).
@@ -210,8 +210,14 @@ or label success posts nothing. Prod always posts.
 | `deploy_notify_oncall_subteam` | blank | Slack user group ID mentioned on prod failures. |
 | `deploy_notify_token_secret` | `/platform/deploy-notify/slack-bot-token` | Secrets Manager secret holding the bot token. |
 
-**Token**: read at runtime from AWS Secrets Manager (the `get-secret-value` call) in the account in use, with the
-deploy credentials. Secrets Manager means no repo secret and no change in any caller repo, and follows PLAT-482. It is
+**Credentials**: the step `deploy-outcome-credentials` (`if: always()`, `continue-on-error`, at most 30 seconds) gets the
+deploy role through OIDC with a session policy that only allows reading the token secret, and passes it to the outcome
+step alone. The deploy credentials can't be used, because they are not configured when the gate holds the deploy or an
+install fails. If the step fails, nothing is posted and no AWS call is made: credentials left by an earlier step of the
+job are never used.
+
+**Token**: read at runtime from AWS Secrets Manager (the `get-secret-value` call) in the account in use, with those
+credentials. Secrets Manager means no repo secret and no change in any caller repo, and follows PLAT-482. It is
 masked, and goes to curl only as a header on stdin, never in argv, logs or `GITHUB_OUTPUT`. A missing secret or access
 denied means no post.
 
