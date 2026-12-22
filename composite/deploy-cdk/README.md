@@ -119,7 +119,7 @@ management and every repo outside `dev_lock_repos` skip both the build-first ste
 ## The prod gate (PLAT-936)
 
 In the production account only (`prod_account_id`, found with `aws sts get-caller-identity`), the step `prod-gate`
-runs right after the AWS credentials, before anything is installed or built, and stops the deploy when:
+runs before anything is installed or built, and stops the deploy when:
 
 1. prod is **frozen**: `prod is frozen: <reason>`. A freeze wins, even over the actor's own quicksilver.
 2. **quicksilver** is active and held by someone else: `prod is held by <name> until <US Eastern time>`. The Slack user
@@ -135,6 +135,10 @@ It **fails closed**: if the state can't be read (CLI error, timeout, missing tab
 deploys stop with outcome `error`, unless the break-glass is on. A failed account lookup does the same, since it could be
 production, so an STS failure also stops deploys to development and other accounts. Every `aws` call has 3 s connect /
 5 s read timeouts and 2 attempts.
+
+The gate has its own credentials, from the step `prod-gate-credentials`: the deploy role through OIDC, with a session
+policy that allows only the calls below, passed to the gate step alone. The installs never see them, and the full deploy
+credentials are configured after the installs.
 
 Only `deploy-cdk` has this gate. `deploy-cdk-static-site` does not: today only this repo's dummy development stack uses
 it, so add the gate there before using it for a production stack.

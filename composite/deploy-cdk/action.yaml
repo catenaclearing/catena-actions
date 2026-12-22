@@ -125,12 +125,39 @@ runs:
       env:
         LANGUAGE: ${{ inputs.language }}
 
-    - name: Configure AWS credentials
+    # Credentials for the prod gate only: outputs instead of job-wide environment variables, so the installs below never
+    # see them, limited to what prod-gate.sh calls. Always through OIDC: credentials an earlier step left in the job are
+    # blanked, or the action would fall back to them when there is no OIDC token.
+    - name: Get credentials for the prod deploy gate
+      id: prod-gate-credentials
       uses: aws-actions/configure-aws-credentials@v6
       with:
         role-to-assume: ${{ inputs.role_to_assume }}
         role-session-name: ${{ github.event.repository.name }}-${{ github.actor }}
         aws-region: ${{ inputs.aws_region }}
+        role-chaining: false
+        output-credentials: true
+        output-env-credentials: false
+        inline-session-policy: |
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
+                "Resource": "arn:aws:dynamodb:*:*:table/${{ inputs.prod_gate_table_name }}"
+              },
+              {
+                "Effect": "Allow",
+                "Action": "ssm:GetParameter",
+                "Resource": "arn:aws:ssm:*:*:parameter/platform/prod-gate/break-glass"
+              }
+            ]
+          }
+      env:
+        AWS_ACCESS_KEY_ID: ""
+        AWS_SECRET_ACCESS_KEY: ""
+        AWS_SESSION_TOKEN: ""
 
     # Prod gate (PLAT-936): in the production account only, stops the deploy while prod is frozen or held by someone
     # else's quicksilver, before anything is installed or built, so a failed install can't keep a held run from being
@@ -155,6 +182,9 @@ runs:
         GITHUB_REF: ${{ github.ref }}
         GITHUB_SERVER_URL: ${{ github.server_url }}
         AWS_REGION: ${{ inputs.aws_region }}
+        AWS_ACCESS_KEY_ID: ${{ steps.prod-gate-credentials.outputs.aws-access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ steps.prod-gate-credentials.outputs.aws-secret-access-key }}
+        AWS_SESSION_TOKEN: ${{ steps.prod-gate-credentials.outputs.aws-session-token }}
 
     - name: Set up pnpm
       if: inputs.language == 'typescript'
@@ -239,6 +269,13 @@ runs:
       uses: actions/setup-node@v6
       with:
         node-version: 24
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v6
+      with:
+        role-to-assume: ${{ inputs.role_to_assume }}
+        role-session-name: ${{ github.event.repository.name }}-${{ github.actor }}
+        aws-region: ${{ inputs.aws_region }}
 
     # Dev environment lock (PLAT-473). Three steps, built so that nothing here can fail a deploy by accident:
     #   1. the gate decides, and can never fail (script exits 0, and continue-on-error as a second net);

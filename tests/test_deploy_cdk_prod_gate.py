@@ -393,10 +393,21 @@ def test_a_blank_prod_account_is_skipped_once_the_account_was_read(tmp_path, fak
 GATE_STEP = step("prod-gate")
 
 
-def test_the_gate_runs_after_credentials_and_before_the_guard_and_the_deploy():
+GATE_CREDENTIALS = step("prod-gate-credentials")
+INSTALLS = (
+    "Set up pnpm",
+    "Set up Node.js with pnpm",
+    "Install Node dependencies",
+    "Set Up Environment and load Cached Dependencies",
+    "Setup Node.js",
+)
+
+
+def test_the_gate_runs_after_its_credentials_and_before_the_guard_and_the_deploy():
     order = [
-        position("Configure AWS credentials"),
+        position("prod-gate-credentials"),
         position("prod-gate"),
+        position("Configure AWS credentials"),
         position("Guard against overwriting another service's stack"),
         position("CDK Deploy"),
     ]
@@ -405,8 +416,50 @@ def test_the_gate_runs_after_credentials_and_before_the_guard_and_the_deploy():
 
 def test_the_gate_runs_before_anything_is_installed():
     """A failed install must not keep a held run from being recorded for the re-run."""
-    for name in ("Set up pnpm", "Install Node dependencies", "Set Up Environment and load Cached Dependencies"):
+    for name in INSTALLS:
         assert position("prod-gate") < position(name)
+
+
+def test_the_installs_never_see_aws_credentials():
+    """The only credentials before them are step outputs that the gate alone reads."""
+    for name in INSTALLS:
+        assert position(name) < position("Configure AWS credentials")
+    before = [item for item in STEPS[: position("Configure AWS credentials")] if "configure-aws-credentials" in item.get("uses", "")]
+    assert before == [GATE_CREDENTIALS]
+    assert GATE_CREDENTIALS["with"]["output-credentials"] is True
+    assert GATE_CREDENTIALS["with"]["output-env-credentials"] is False
+    readers = [item.get("id") for item in STEPS if "steps.prod-gate-credentials" in json.dumps(item)]
+    assert readers == ["prod-gate"]
+    for name in ("access-key-id", "secret-access-key", "session-token"):
+        variable = f"AWS_{name.replace('-', '_').upper()}"
+        assert GATE_STEP["env"][variable] == f"${{{{ steps.prod-gate-credentials.outputs.aws-{name} }}}}"
+
+
+def test_the_gate_credentials_are_the_deploy_role_through_oidc_only():
+    """With credentials left by an earlier step and no OIDC token, the action would assume the role with those."""
+    assert GATE_CREDENTIALS["env"] == {"AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": "", "AWS_SESSION_TOKEN": ""}
+    assert GATE_CREDENTIALS["with"]["role-chaining"] is False
+    assert "aws-access-key-id" not in GATE_CREDENTIALS["with"]
+    assert "continue-on-error" not in GATE_CREDENTIALS
+    deploy = step("Configure AWS credentials")
+    assert GATE_CREDENTIALS["uses"] == deploy["uses"]
+    assert deploy["with"].items() <= GATE_CREDENTIALS["with"].items()
+
+
+def test_the_gate_credentials_allow_only_what_the_gate_calls():
+    policy = json.loads(GATE_CREDENTIALS["with"]["inline-session-policy"])
+    assert policy["Statement"] == [
+        {
+            "Effect": "Allow",
+            "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
+            "Resource": "arn:aws:dynamodb:*:*:table/${{ inputs.prod_gate_table_name }}",
+        },
+        {
+            "Effect": "Allow",
+            "Action": "ssm:GetParameter",
+            "Resource": "arn:aws:ssm:*:*:parameter/platform/prod-gate/break-glass",
+        },
+    ]
 
 
 def test_the_gate_can_fail_the_job():

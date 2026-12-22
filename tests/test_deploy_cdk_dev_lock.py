@@ -216,8 +216,8 @@ def position(name_or_id: str) -> int:
 
 def test_the_lock_is_taken_after_credentials_and_before_anything_is_deployed():
     order = [
-        position("Configure AWS credentials"),
         position("prod-gate"),
+        position("Configure AWS credentials"),
         position("dev-lock-gate"),
         position("early-guard"),
         position("prebuild"),
@@ -263,12 +263,12 @@ def test_a_deliberate_block_stops_the_deploy_and_nothing_else_does():
 
 def test_the_steps_that_were_already_there_are_unchanged_and_in_order():
     original = [
-        "Configure AWS credentials",
         "Set Up Environment and load Cached Dependencies",
         "Set up Docker Buildx",
         "Expose GitHub Runtime (for gha cache)",
         "Cache CDK",
         "Setup Node.js",
+        "Configure AWS credentials",
         "Guard against overwriting another service's stack",
         "CDK Deploy",
     ]
