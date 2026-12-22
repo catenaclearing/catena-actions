@@ -114,7 +114,7 @@ main() {
       if [[ "$subteam" =~ ^S[A-Z0-9]+$ ]]; then
         mention="$mention <!subteam^${subteam}>"
       else
-        log "::warning::deploy_notify_oncall_subteam is blank or invalid, posting the prod failure without the on-call group"
+        echo "::warning::deploy outcome: deploy_notify_oncall_subteam is blank or invalid, posting the prod failure without the on-call group"
       fi
     fi
   fi
