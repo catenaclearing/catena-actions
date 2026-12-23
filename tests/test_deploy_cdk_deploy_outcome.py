@@ -222,6 +222,7 @@ def fakes_fixture(tmp_path: Path) -> Path:
         # Like the real get-parameters: a blank name fails the call, an unknown one is listed in InvalidParameters.
         "  ssm)\n"
         '    [ -n "$FAKE_SSM_FAIL" ] && { echo "AccessDeniedException" >&2; exit 254; }\n'
+        '    [ -n "$FAKE_SSM_DENY" ] && [[ " $* " == *" $FAKE_SSM_DENY "* ]] && { echo "AccessDeniedException" >&2; exit 254; }\n'
         "    shift 3\n"
         "    for arg; do\n"
         "      shift\n"
@@ -354,7 +355,8 @@ def test_with_the_defaults_a_prod_failure_posts_to_the_parameters_channel_and_me
     assert result.code == 0
     assert result.body["channel"] == PROD_CHANNEL
     assert f"<!subteam^{SUBTEAM}>" in result.text
-    assert f"ssm get-parameters --names {CHANNEL_PARAMETER} {ONCALL_PARAMETER} --output json" in result.aws_log
+    assert f"ssm get-parameters --names {CHANNEL_PARAMETER} --output json" in result.aws_log
+    assert f"ssm get-parameters --names {ONCALL_PARAMETER} --output json" in result.aws_log
     assert "--secret-id /platform/prod-deploy-control/slack-bot-token " in result.aws_log
 
 
@@ -503,7 +505,9 @@ def test_dev_mentions_by_outcome_and_never_the_subteam(tmp_path, fakes, outcome)
 
 
 @pytest.mark.parametrize(
-    "group", [{"FAKE_PARAMETERS": parameters(group=None)}, {"ONCALL_PARAMETER": ""}], ids=["missing", "blank-name"]
+    "group",
+    [{"FAKE_PARAMETERS": parameters(group=None)}, {"ONCALL_PARAMETER": ""}, {"FAKE_SSM_DENY": ONCALL_PARAMETER}],
+    ids=["missing", "blank-name", "denied"],
 )
 def test_a_prod_failure_without_a_subteam_posts_with_here_only_and_warns(tmp_path, fakes, group):
     result = prod(tmp_path, fakes, IS_FAILURE="true", **group)
@@ -616,9 +620,12 @@ def test_a_message_is_valid_json_with_awkward_characters(tmp_path, fakes):
 # the token
 
 
-def test_every_aws_call_is_bounded(tmp_path, fakes):
-    calls = prod(tmp_path, fakes).aws_log.splitlines()
-    assert [call.split()[0] for call in calls] == ["sts", "ssm", "secretsmanager"]
+@pytest.mark.parametrize(
+    ("outcome", "services"), [("success", ["sts", "ssm", "secretsmanager"]), ("failure", ["sts", "ssm", "ssm", "secretsmanager"])]
+)
+def test_every_aws_call_is_bounded(tmp_path, fakes, outcome, services):
+    calls = prod(tmp_path, fakes, **OUTCOMES[outcome]).aws_log.splitlines()
+    assert [call.split()[0] for call in calls] == services
     assert all("--cli-connect-timeout 3 --cli-read-timeout 5" in call for call in calls)
     assert "export AWS_MAX_ATTEMPTS=2" in SCRIPT.read_text()
 

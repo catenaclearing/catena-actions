@@ -50,7 +50,7 @@ duration() {
 }
 
 main() {
-  local dev_account prod_account channel_name oncall_name names parameters subteam account env_name channel
+  local dev_account prod_account channel_name oncall_name parameters subteam account env_name channel
   local outcome post mention title icon token body_file response ok err text pr_part
 
   for tool in aws curl jq; do
@@ -119,13 +119,7 @@ main() {
     return
   fi
 
-  # A parameter that does not exist is left out of the answer; a blank name would fail the whole call.
-  names=("$channel_name")
-  oncall_name="$(trim "$ONCALL_PARAMETER")"
-  if [ -n "$oncall_name" ]; then
-    names+=("$oncall_name")
-  fi
-  if ! parameters="$(aws ssm get-parameters --names "${names[@]}" --output json "${AWS_TIMEOUTS[@]}" 2>/dev/null)"; then
+  if ! parameters="$(aws ssm get-parameters --names "$channel_name" --output json "${AWS_TIMEOUTS[@]}" 2>/dev/null)"; then
     log "not posting, could not read the Slack channel from Parameter Store (access denied or AWS error)"
     return
   fi
@@ -139,11 +133,17 @@ main() {
   if [ "$outcome" = failure ]; then
     mention="<!here>"
     if [ "$env_name" = prod ]; then
+      # Read on its own: if this is denied or fails, the failure must still be posted.
+      oncall_name="$(trim "$ONCALL_PARAMETER")"
+      parameters=""
+      if [ -n "$oncall_name" ]; then
+        parameters="$(aws ssm get-parameters --names "$oncall_name" --output json "${AWS_TIMEOUTS[@]}" 2>/dev/null)"
+      fi
       subteam="$(parameter "$parameters" "$oncall_name")"
       if [[ "$subteam" =~ ^S[A-Z0-9]+$ ]]; then
         mention="$mention <!subteam^${subteam}>"
       else
-        echo "::warning::deploy outcome: the on-call group parameter is blank, missing or invalid, posting the prod failure without the on-call group"
+        echo "::warning::deploy outcome: the on-call group parameter is blank, missing, unreadable or invalid, posting the prod failure without the on-call group"
       fi
     fi
   fi

@@ -197,7 +197,7 @@ normal outcome applies. `failure` is `github.action_status == 'failure'`, which 
 only, not caller-job steps that ran before `deploy-cdk`.
 
 **Mentions**: success, cancelled, held and blocked mention nobody. A failure mentions `<!here>`, plus
-`<!subteam^ID>` in prod only. When `deploy_notify_oncall_parameter` is blank, missing or does not hold a user group ID (`S...`), the prod failure posts with `<!here>` only,
+`<!subteam^ID>` in prod only. When `deploy_notify_oncall_parameter` is blank, missing, unreadable or does not hold a user group ID (`S...`), the prod failure posts with `<!here>` only,
 and logs a warning.
 
 **Which dev deploys post**: failures always. Success, cancelled, held and blocked only for pushes to `main`; a dev PR
@@ -221,7 +221,7 @@ masked, and goes to curl only as a header on stdin, never in argv, logs or `GITH
 denied means no post.
 
 **Slack IDs**: this repo is public, so channel and user group IDs live in SSM Parameter Store in the account in use, never
-here. One `get-parameters` call reads both. If it fails, or there is no channel ID, nothing is posted.
+here. If the channel can't be read, nothing is posted. The group is read separately, only for a prod failure.
 
 **One-time setup (human)**: in each account that should post, create the secret and the two parameters (type `String`, in
 `aws_region`), and grant the deployer role `secretsmanager:GetSecretValue` on the secret and `ssm:GetParameters` on both
