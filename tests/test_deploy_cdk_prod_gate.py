@@ -439,11 +439,30 @@ def test_the_gate_credentials_are_the_deploy_role_through_oidc_only():
     """With credentials left by an earlier step and no OIDC token, the action would assume the role with those."""
     assert GATE_CREDENTIALS["env"] == {"AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": "", "AWS_SESSION_TOKEN": ""}
     assert GATE_CREDENTIALS["with"]["role-chaining"] is False
+    assert GATE_CREDENTIALS["with"]["translate-env-variables"] is False
+    assert "web-identity-token-file" not in GATE_CREDENTIALS["with"]
     assert "aws-access-key-id" not in GATE_CREDENTIALS["with"]
     assert "continue-on-error" not in GATE_CREDENTIALS
     deploy = step("Configure AWS credentials")
     assert GATE_CREDENTIALS["uses"] == deploy["uses"]
     assert deploy["with"].items() <= GATE_CREDENTIALS["with"].items()
+
+
+@pytest.mark.parametrize(("token", "code"), [("a-token", 0), ("", 1), (None, 1)])
+def test_a_deploy_without_a_github_oidc_token_stops_before_any_aws_login(token, code):
+    """Even with other AWS logins available in the job."""
+    require = step("Require GitHub OIDC")
+    assert "if" not in require
+    assert "continue-on-error" not in require
+    first_login = next(index for index, item in enumerate(STEPS) if "configure-aws-credentials" in item.get("uses", ""))
+    assert position("Require GitHub OIDC") < first_login
+    env = {"PATH": os.environ["PATH"], "AWS_PROFILE": "other", "WEB_IDENTITY_TOKEN_FILE": "token-file"}
+    if token is not None:
+        env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = token
+    result = subprocess.run(["/bin/bash", "-e", "-c", require["run"]], env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert result.returncode == code
+    assert ("id-token: write" in result.stdout) is (code == 1)
+    assert "a-token" not in result.stdout + result.stderr
 
 
 def test_the_gate_credentials_allow_only_what_the_gate_calls():

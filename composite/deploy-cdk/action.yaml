@@ -125,9 +125,18 @@ runs:
       env:
         LANGUAGE: ${{ inputs.language }}
 
+    # Without GitHub's OIDC token, configure-aws-credentials would assume the role with whatever AWS login it finds.
+    - name: Require GitHub OIDC
+      shell: bash
+      run: |
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "::error::no GitHub OIDC token: the deploy job needs 'permissions: id-token: write'."
+          exit 1
+        fi
+
     # Credentials for the prod gate only: outputs instead of job-wide environment variables, so the installs below never
-    # see them, limited to what prod-gate.sh calls. Always through OIDC: credentials an earlier step left in the job are
-    # blanked, or the action would fall back to them when there is no OIDC token.
+    # see them, limited to what prod-gate.sh calls. Always through OIDC: AWS credentials and inputs (such as
+    # WEB_IDENTITY_TOKEN_FILE) that an earlier step left in the environment are not used.
     - name: Get credentials for the prod deploy gate
       id: prod-gate-credentials
       uses: aws-actions/configure-aws-credentials@v6
@@ -136,6 +145,7 @@ runs:
         role-session-name: ${{ github.event.repository.name }}-${{ github.actor }}
         aws-region: ${{ inputs.aws_region }}
         role-chaining: false
+        translate-env-variables: false
         output-credentials: true
         output-env-credentials: false
         inline-session-policy: |

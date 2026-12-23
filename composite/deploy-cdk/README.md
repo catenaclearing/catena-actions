@@ -138,7 +138,8 @@ production, so an STS failure also stops deploys to development and other accoun
 
 The gate has its own credentials, from the step `prod-gate-credentials`: the deploy role through OIDC, with a session
 policy that allows only the calls below, passed to the gate step alone. The installs never see them, and the full deploy
-credentials are configured after the installs.
+credentials are configured after the installs. Without a GitHub OIDC token (`permissions: id-token: write`) the deploy
+stops before the gate.
 
 Only `deploy-cdk` has this gate. `deploy-cdk-static-site` does not: today only this repo's dummy development stack uses
 it, so add the gate there before using it for a production stack.
