@@ -1,6 +1,7 @@
 #!/bin/bash
-# Post the outcome of this deploy to Slack (PLAT-934): to the dev channel in the development account, to the prod
-# channel in the production account, and nowhere for any other account.
+# Post the outcome of this deploy to Slack (PLAT-934), in the development and production accounts only: to the channel
+# named by that account's SSM parameter, and nowhere when the account has none. This repo is public, so no Slack ID may
+# be written here or logged.
 #
 # This runs at the end of every deploy of every repo that uses deploy-cdk, so it must never fail or hang one: it
 # always exits 0, and says on stdout why it did not post. The Slack bot token is read from AWS Secrets Manager at
@@ -27,6 +28,11 @@ esc() {
 
 trim() { printf '%s' "${1//[[:space:]]/}"; }
 
+# The value of parameter $2 in the get-parameters answer $1; empty when it is not there.
+parameter() {
+  trim "$(printf '%s' "$1" | jq -r --arg name "$2" '.Parameters[]? | select(.Name == $name) | .Value' 2>/dev/null)"
+}
+
 duration() {
   local start now secs
   start="$(trim "$START_EPOCH")"
@@ -44,7 +50,7 @@ duration() {
 }
 
 main() {
-  local dev_account prod_account channel_dev channel_prod subteam account env_name channel
+  local dev_account prod_account channel_name oncall_name names parameters subteam account env_name channel
   local outcome post mention title icon token body_file response ok err text pr_part
 
   for tool in aws curl jq; do
@@ -77,16 +83,15 @@ main() {
   fi
   if [ -n "$dev_account" ] && [ "$account" = "$dev_account" ]; then
     env_name=dev
-    channel="$(trim "$CHANNEL_DEV")"
   elif [ -n "$prod_account" ] && [ "$account" = "$prod_account" ]; then
     env_name=prod
-    channel="$(trim "$CHANNEL_PROD")"
   else
     log "not posting, the account in use is neither the development nor the production account"
     return
   fi
-  if [ -z "$channel" ]; then
-    log "not posting, deploy_notify_${env_name}_channel is blank (${env_name} notifications are off)"
+  channel_name="$(trim "$CHANNEL_PARAMETER")"
+  if [ -z "$channel_name" ]; then
+    log "not posting, deploy_notify_channel_parameter is blank (notifications are off)"
     return
   fi
 
@@ -114,15 +119,31 @@ main() {
     return
   fi
 
+  # A parameter that does not exist is left out of the answer; a blank name would fail the whole call.
+  names=("$channel_name")
+  oncall_name="$(trim "$ONCALL_PARAMETER")"
+  if [ -n "$oncall_name" ]; then
+    names+=("$oncall_name")
+  fi
+  if ! parameters="$(aws ssm get-parameters --names "${names[@]}" --output json "${AWS_TIMEOUTS[@]}" 2>/dev/null)"; then
+    log "not posting, could not read the Slack channel from Parameter Store (access denied or AWS error)"
+    return
+  fi
+  channel="$(parameter "$parameters" "$channel_name")"
+  if ! [[ "$channel" =~ ^[CG][A-Z0-9]+$ ]]; then
+    log "not posting, ${channel_name} is missing or is not a Slack channel ID (${env_name} notifications are off)"
+    return
+  fi
+
   mention=""
   if [ "$outcome" = failure ]; then
     mention="<!here>"
     if [ "$env_name" = prod ]; then
-      subteam="$(trim "$ONCALL_SUBTEAM")"
+      subteam="$(parameter "$parameters" "$oncall_name")"
       if [[ "$subteam" =~ ^S[A-Z0-9]+$ ]]; then
         mention="$mention <!subteam^${subteam}>"
       else
-        echo "::warning::deploy outcome: deploy_notify_oncall_subteam is blank or invalid, posting the prod failure without the on-call group"
+        echo "::warning::deploy outcome: the on-call group parameter is blank, missing or invalid, posting the prod failure without the on-call group"
       fi
     fi
   fi

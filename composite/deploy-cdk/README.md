@@ -187,9 +187,9 @@ setting, no credentials, unknown account, no token, Slack error, curl timeout, m
 environment, ref, PR number when there is one, the actor as a plain GitHub login (no Slack mention), short SHA, duration
 and the run link (with the attempt).
 
-**Environments** come from `aws sts get-caller-identity`: the account equal to `dev_lock_account_id` posts to the dev
-channel, `prod_account_id` to the prod channel. Management, any other account, a failed lookup or a blank account
-setting post nothing and make no Slack call.
+**Environments** come from `aws sts get-caller-identity`: only `dev_lock_account_id` and
+`prod_account_id` post, each to the channel in its own `deploy_notify_channel_parameter`. An account without that
+parameter, management, any other account, a failed lookup or a blank account setting post nothing and make no Slack call.
 
 **Outcomes**: `success`, `failure`, `cancelled`, `held` (`steps.prod-gate.outputs.outcome == 'held'`, wins over failure)
 and `blocked` (the `dev-lock-blocked` step ran: dev is locked). Without a `prod-gate` step the output is empty and the
@@ -197,7 +197,7 @@ normal outcome applies. `failure` is `github.action_status == 'failure'`, which 
 only, not caller-job steps that ran before `deploy-cdk`.
 
 **Mentions**: success, cancelled, held and blocked mention nobody. A failure mentions `<!here>`, plus
-`<!subteam^ID>` in prod only. With a blank `deploy_notify_oncall_subteam`, or one that is not a user group ID (`S...`), the prod failure posts with `<!here>` only,
+`<!subteam^ID>` in prod only. When `deploy_notify_oncall_parameter` is blank, missing or does not hold a user group ID (`S...`), the prod failure posts with `<!here>` only,
 and logs a warning.
 
 **Which dev deploys post**: failures always. Success, cancelled, held and blocked only for pushes to `main`; a dev PR
@@ -205,14 +205,13 @@ or label success posts nothing. Prod always posts.
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `deploy_notify_dev_channel` | `C0C8QNN8YBX` | Dev channel ID; blank turns dev posts off. |
-| `deploy_notify_prod_channel` | blank | Prod channel ID; blank turns prod posts off. |
-| `deploy_notify_oncall_subteam` | blank | Slack user group ID mentioned on prod failures. |
-| `deploy_notify_token_secret` | `/platform/deploy-notify/slack-bot-token` | Secrets Manager secret holding the bot token. |
+| `deploy_notify_channel_parameter` | `/platform/deploy-notify/channel` | SSM parameter holding the channel ID; blank turns posts off. |
+| `deploy_notify_oncall_parameter` | `/platform/deploy-notify/oncall-group` | SSM parameter holding the user group ID mentioned on prod failures. |
+| `deploy_notify_token_secret` | `/platform/prod-deploy-control/slack-bot-token` | Secrets Manager secret holding the bot token. |
 
 **Credentials**: the step `deploy-outcome-credentials` (`if: always()`, `continue-on-error`, at most 30 seconds) gets the
-deploy role through OIDC with a session policy that only allows reading the token secret, and passes it to the outcome
-step alone. The deploy credentials can't be used, because they are not configured when the gate holds the deploy or an
+deploy role through OIDC with a session policy that only allows reading the token secret and the two parameters, and passes it
+to the outcome step alone. The deploy credentials can't be used, because they are not configured when the gate holds the deploy or an
 install fails. If the step fails, or is skipped because there is no GitHub OIDC token, nothing is posted and no AWS call is made: credentials left by an earlier step of the
 job are never used.
 
@@ -221,9 +220,13 @@ credentials. Secrets Manager means no repo secret and no change in any caller re
 masked, and goes to curl only as a header on stdin, never in argv, logs or `GITHUB_OUTPUT`. A missing secret or access
 denied means no post.
 
-**One-time setup (human)**: create the prod channel and set `deploy_notify_prod_channel`; create the secret in the dev
-and prod accounts; grant the deployer role `secretsmanager:GetSecretValue` on it in each account; set the on-call user
-group ID in `deploy_notify_oncall_subteam`; invite the Slack app to both channels.
+**Slack IDs**: this repo is public, so channel and user group IDs live in SSM Parameter Store in the account in use, never
+here. One `get-parameters` call reads both. If it fails, or there is no channel ID, nothing is posted.
+
+**One-time setup (human)**: in each account that should post, create the secret and the two parameters (type `String`, in
+`aws_region`), and grant the deployer role `secretsmanager:GetSecretValue` on the secret and `ssm:GetParameters` on both
+parameters; invite the Slack app to that account's channel. An account without the secret or the channel parameter posts
+nothing, and its deploys are unaffected.
 
 **Prod-gate interface**: step id `prod-gate` writes `outcome` = `skipped` | `allowed` | `held` | `error`; only `held`
 changes the post.

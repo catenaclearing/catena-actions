@@ -296,9 +296,8 @@ def test_existing_inputs_are_unchanged():
         assert ACTION["inputs"][name]["required"] is True
     assert ACTION["inputs"]["exclusively"]["default"] == "false"
     for name in (
-        "deploy_notify_dev_channel",
-        "deploy_notify_prod_channel",
-        "deploy_notify_oncall_subteam",
+        "deploy_notify_channel_parameter",
+        "deploy_notify_oncall_parameter",
         "deploy_notify_token_secret",
     ):
         assert ACTION["inputs"][name]["required"] is False

@@ -33,9 +33,11 @@ assert set(ACCOUNTS) == {"DEVELOPMENT", "PRODUCTION", "MANAGEMENT"}, "could not 
 DEV, PROD, MANAGEMENT = ACCOUNTS["DEVELOPMENT"], ACCOUNTS["PRODUCTION"], ACCOUNTS["MANAGEMENT"]
 
 TOKEN = "xoxb-super-secret-token-123"
-DEV_CHANNEL = "CDEV"
-PROD_CHANNEL = "CPROD"
-SUBTEAM = "S0ONCALL1"
+DEV_CHANNEL = "C0TESTDEV"
+PROD_CHANNEL = "C0TESTPROD"
+SUBTEAM = "S0TESTGROUP"
+CHANNEL_PARAMETER = "/platform/deploy-notify/channel"
+ONCALL_PARAMETER = "/platform/deploy-notify/oncall-group"
 
 ACTION = yaml.safe_load((ACTION_DIR / "action.yaml").read_text())
 STEPS = ACTION["runs"]["steps"]
@@ -116,15 +118,39 @@ def test_the_outcome_credentials_are_the_deploy_role_through_oidc_and_reach_only
         assert env[variable] == f"${{{{ steps.deploy-outcome-credentials.outputs.{output} }}}}"
 
 
-def test_the_outcome_credentials_can_only_read_the_token_secret():
-    policy = json.loads(CREDENTIALS_STEP["with"]["inline-session-policy"])
-    assert policy["Statement"] == [
+def session_policy(**inputs: str) -> dict:
+    """The policy as the runner renders it, with the action's defaults for the inputs that are not given."""
+    text = CREDENTIALS_STEP["with"]["inline-session-policy"]
+    values = {name: item.get("default", "") for name, item in ACTION["inputs"].items()} | inputs
+    return json.loads(re.sub(r"\$\{\{ inputs\.(\w+) \}\}", lambda ref: values[ref[1]], text))
+
+
+def test_the_outcome_credentials_can_only_read_the_token_secret_and_the_two_parameters():
+    assert session_policy()["Statement"] == [
         {
             "Effect": "Allow",
             "Action": "secretsmanager:GetSecretValue",
-            "Resource": "arn:aws:secretsmanager:*:*:secret:${{ inputs.deploy_notify_token_secret }}-*",
-        }
+            "Resource": "arn:aws:secretsmanager:*:*:secret:/platform/prod-deploy-control/slack-bot-token-*",
+        },
+        {
+            "Effect": "Allow",
+            "Action": "ssm:GetParameters",
+            "Resource": [
+                "arn:aws:ssm:*:*:parameter/platform/deploy-notify/channel",
+                "arn:aws:ssm:*:*:parameter/platform/deploy-notify/oncall-group",
+            ],
+        },
     ]
+
+
+def test_blank_parameter_names_leave_a_valid_policy_that_allows_no_parameter():
+    policy = session_policy(deploy_notify_channel_parameter="", deploy_notify_oncall_parameter="")
+    assert policy["Statement"][1]["Resource"] == ["arn:aws:ssm:*:*:parameter"] * 2
+
+
+@pytest.mark.parametrize("name", ["action.yaml", "README.md", "deploy-outcome.sh"])
+def test_no_slack_id_is_in_this_public_repo(name):
+    assert re.findall(r"\b[CGSUW]0[A-Z0-9]{6,}\b", (ACTION_DIR / name).read_text()) == []
 
 
 def test_every_step_uses_only_what_the_runner_accepts_in_a_composite():
@@ -164,15 +190,13 @@ def test_the_start_time_step_cannot_fail_the_job():
 
 def test_the_new_inputs_and_their_defaults():
     inputs = ACTION["inputs"]
-    assert inputs["deploy_notify_dev_channel"]["default"] == "C0C8QNN8YBX"
-    assert inputs["deploy_notify_prod_channel"]["default"] == ""
-    assert inputs["deploy_notify_oncall_subteam"]["default"] == ""
-    assert inputs["deploy_notify_token_secret"]["default"] == "/platform/deploy-notify/slack-bot-token"
+    assert inputs["deploy_notify_channel_parameter"]["default"] == CHANNEL_PARAMETER
+    assert inputs["deploy_notify_oncall_parameter"]["default"] == ONCALL_PARAMETER
+    assert inputs["deploy_notify_token_secret"]["default"] == "/platform/prod-deploy-control/slack-bot-token"
     assert inputs["prod_account_id"]["default"] == PROD
     for name in (
-        "deploy_notify_dev_channel",
-        "deploy_notify_prod_channel",
-        "deploy_notify_oncall_subteam",
+        "deploy_notify_channel_parameter",
+        "deploy_notify_oncall_parameter",
         "deploy_notify_token_secret",
     ):
         assert inputs[name]["required"] is False
@@ -183,7 +207,7 @@ def test_the_new_inputs_and_their_defaults():
 
 @pytest.fixture(name="fakes")
 def fakes_fixture(tmp_path: Path) -> Path:
-    """Fake `aws` (sts and secretsmanager) and fake `curl` (logs argv, stdin and body; can fail or answer anything)."""
+    """Fake `aws` (sts, ssm and secretsmanager) and fake `curl` (logs argv, stdin and body; can fail or answer anything)."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     aws = bin_dir / "aws"
@@ -195,6 +219,18 @@ def fakes_fixture(tmp_path: Path) -> Path:
         "  sts)\n"
         '    [ -n "$FAKE_AWS_FAIL" ] && { echo boom >&2; exit 255; }\n'
         '    echo "$FAKE_AWS_ACCOUNT" ;;\n'
+        # Like the real get-parameters: a blank name fails the call, an unknown one is listed in InvalidParameters.
+        "  ssm)\n"
+        '    [ -n "$FAKE_SSM_FAIL" ] && { echo "AccessDeniedException" >&2; exit 254; }\n'
+        "    shift 3\n"
+        "    for arg; do\n"
+        "      shift\n"
+        '      case "$arg" in --*) break ;; "") exit 254 ;; *) set -- "$@" "$arg"; count=$((count + 1)) ;; esac\n'
+        "    done\n"
+        '    while [ $# -gt "$count" ]; do shift; done\n'
+        '    jq -n --argjson store "$FAKE_PARAMETERS" \'$ARGS.positional as $names | {\n'
+        "      Parameters: [$names[] | select($store[.] != null) | {Name: ., Value: $store[.]}],\n"
+        '      InvalidParameters: [$names[] | select($store[.] == null)]}\' --args "$@" ;;\n'
         "  secretsmanager)\n"
         '    [ -n "$FAKE_SECRET_FAIL" ] && { echo "AccessDenied" >&2; exit 254; }\n'
         '    echo "$FAKE_TOKEN" ;;\n'
@@ -238,6 +274,11 @@ class Result:
         return self.body["text"]
 
 
+def parameters(channel: str | None = PROD_CHANNEL, group: str | None = SUBTEAM) -> str:
+    """The account's Parameter Store, for FAKE_PARAMETERS; None leaves that parameter out."""
+    return json.dumps({CHANNEL_PARAMETER: channel, ONCALL_PARAMETER: group})
+
+
 def run_script(tmp_path: Path, fakes: Path, path: str | None = None, **overrides: str) -> Result:
     env = {
         "PATH": path or f"{fakes}{os.pathsep}{os.environ['PATH']}",
@@ -254,9 +295,9 @@ def run_script(tmp_path: Path, fakes: Path, path: str | None = None, **overrides
         "AWS_SESSION_TOKEN": "own-token",
         "DEV_LOCK_ACCOUNT_ID": DEV,
         "PROD_ACCOUNT_ID": PROD,
-        "CHANNEL_DEV": DEV_CHANNEL,
-        "CHANNEL_PROD": PROD_CHANNEL,
-        "ONCALL_SUBTEAM": SUBTEAM,
+        "FAKE_PARAMETERS": parameters(),
+        "CHANNEL_PARAMETER": CHANNEL_PARAMETER,
+        "ONCALL_PARAMETER": ONCALL_PARAMETER,
         "TOKEN_SECRET": "/platform/deploy-notify/slack-bot-token",
         "STACK_NAME": "Example-Stack",
         "START_EPOCH": str(int(time.time()) - 125),
@@ -285,7 +326,8 @@ def prod(tmp_path, fakes, **overrides):
 
 
 def dev(tmp_path, fakes, **overrides):
-    return run_script(tmp_path, fakes, FAKE_AWS_ACCOUNT=DEV, **overrides)
+    """Dev with a channel parameter; the real dev account has none, which the tests on the defaults cover."""
+    return run_script(tmp_path, fakes, **{"FAKE_AWS_ACCOUNT": DEV, "FAKE_PARAMETERS": parameters(DEV_CHANNEL), **overrides})
 
 
 OUTCOMES = {
@@ -295,6 +337,32 @@ OUTCOMES = {
     "held": {"IS_FAILURE": "true", "PROD_GATE_OUTCOME": "held"},
     "blocked": {"IS_FAILURE": "true", "DEV_LOCK_BLOCKED_OUTCOME": "failure"},
 }
+
+
+# the action's own defaults
+
+
+def action_defaults() -> dict[str, str]:
+    """The script's env as the outcome step sets it from the inputs, when the caller passes none of the optional ones."""
+    refs = {name: re.fullmatch(r"\$\{\{ inputs\.(\w+) \}\}", value) for name, value in OUTCOME_STEP["env"].items()}
+    inputs = {name: ACTION["inputs"][ref[1]] for name, ref in refs.items() if ref}
+    return {name: item["default"] for name, item in inputs.items() if "default" in item}
+
+
+def test_with_the_defaults_a_prod_failure_posts_to_the_parameters_channel_and_mentions_its_group(tmp_path, fakes):
+    result = prod(tmp_path, fakes, IS_FAILURE="true", **action_defaults())
+    assert result.code == 0
+    assert result.body["channel"] == PROD_CHANNEL
+    assert f"<!subteam^{SUBTEAM}>" in result.text
+    assert f"ssm get-parameters --names {CHANNEL_PARAMETER} {ONCALL_PARAMETER} --output json" in result.aws_log
+    assert "--secret-id /platform/prod-deploy-control/slack-bot-token " in result.aws_log
+
+
+@pytest.mark.parametrize("answer", [{"FAKE_PARAMETERS": "{}"}, {"FAKE_SSM_FAIL": "1"}], ids=["missing", "denied"])
+def test_with_the_defaults_dev_without_parameters_posts_nothing(tmp_path, fakes, answer):
+    result = dev(tmp_path, fakes, IS_FAILURE="true", **answer, **action_defaults())
+    assert (result.code, result.posted, result.curl_log) == (0, False, "")
+    assert "secretsmanager" not in result.aws_log
 
 
 # environment selection
@@ -323,6 +391,7 @@ def test_other_accounts_post_nothing_and_make_no_slack_call(tmp_path, fakes, acc
     assert (result.code, result.posted, result.curl_log) == (0, False, "")
     assert "neither the development nor the production account" in result.output
     assert "secretsmanager" not in result.aws_log
+    assert "ssm" not in result.aws_log
 
 
 def with_leftover_credentials(outcome: str, outputs: dict[str, str]) -> dict[str, str]:
@@ -376,12 +445,37 @@ def test_blank_account_settings_post_nothing_and_never_match_a_failed_lookup(tmp
     assert (blank_prod.code, blank_prod.posted) == (0, False)
 
 
-@pytest.mark.parametrize(("env_name", "var"), [("prod", "CHANNEL_PROD"), ("dev", "CHANNEL_DEV")])
-def test_a_blank_channel_turns_that_environment_off(tmp_path, fakes, env_name, var):
-    runner = prod if env_name == "prod" else dev
-    result = runner(tmp_path, fakes, IS_FAILURE="true", **{var: " "})
+@pytest.mark.parametrize("runner", [prod, dev])
+def test_a_blank_channel_parameter_name_turns_posts_off(tmp_path, fakes, runner):
+    result = runner(tmp_path, fakes, IS_FAILURE="true", CHANNEL_PARAMETER=" ")
     assert (result.code, result.posted, result.curl_log) == (0, False, "")
     assert "is blank" in result.output
+    assert "ssm" not in result.aws_log
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        ({"FAKE_PARAMETERS": parameters(channel=None)}, "is missing or is not a Slack channel ID"),
+        ({"FAKE_PARAMETERS": parameters(channel="#deploys")}, "is missing or is not a Slack channel ID"),
+        ({"FAKE_SSM_FAIL": "1"}, "could not read the Slack channel from Parameter Store"),
+    ],
+    ids=["missing", "invalid", "denied"],
+)
+def test_without_a_channel_a_prod_failure_posts_nothing_and_says_why(tmp_path, fakes, answer, reason):
+    result = prod(tmp_path, fakes, IS_FAILURE="true", **answer)
+    assert (result.code, result.posted, result.curl_log) == (0, False, "")
+    assert len(result.output.splitlines()) == 1
+    assert reason in result.output
+    assert "#deploys" not in result.output
+    assert "secretsmanager" not in result.aws_log
+
+
+def test_the_slack_ids_are_never_logged(tmp_path, fakes):
+    result = prod(tmp_path, fakes, IS_FAILURE="true")
+    assert result.posted
+    assert PROD_CHANNEL not in result.output
+    assert SUBTEAM not in result.output
 
 
 # mention matrix
@@ -408,8 +502,12 @@ def test_dev_mentions_by_outcome_and_never_the_subteam(tmp_path, fakes, outcome)
         assert "<!" not in result.text
 
 
-def test_a_prod_failure_without_a_subteam_posts_with_here_only_and_warns(tmp_path, fakes):
-    result = prod(tmp_path, fakes, IS_FAILURE="true", ONCALL_SUBTEAM="")
+@pytest.mark.parametrize(
+    "group", [{"FAKE_PARAMETERS": parameters(group=None)}, {"ONCALL_PARAMETER": ""}], ids=["missing", "blank-name"]
+)
+def test_a_prod_failure_without_a_subteam_posts_with_here_only_and_warns(tmp_path, fakes, group):
+    result = prod(tmp_path, fakes, IS_FAILURE="true", **group)
+    assert result.body["channel"] == PROD_CHANNEL
     assert result.text.startswith("<!here> ")
     assert "subteam" not in result.text
     assert "::warning::" in result.output
@@ -417,7 +515,7 @@ def test_a_prod_failure_without_a_subteam_posts_with_here_only_and_warns(tmp_pat
 
 @pytest.mark.parametrize("subteam", ["S1> <!channel", "U0PERSON1", "C0CHANNEL", "oncall", "s0oncall1"])
 def test_a_malformed_subteam_id_is_not_put_in_the_message(tmp_path, fakes, subteam):
-    result = prod(tmp_path, fakes, IS_FAILURE="true", ONCALL_SUBTEAM=subteam)
+    result = prod(tmp_path, fakes, IS_FAILURE="true", FAKE_PARAMETERS=parameters(group=subteam))
     assert "::warning::" in result.output
     assert "<!channel" not in result.text
     assert "subteam" not in result.text
@@ -435,6 +533,7 @@ def test_dev_non_failures_post_only_for_pushes_to_main(tmp_path, fakes, event, r
     result = dev(tmp_path, fakes, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, **OUTCOMES[outcome])
     assert (result.code, result.posted, result.curl_log) == (0, False, "")
     assert "only posted for pushes to main" in result.output
+    assert "ssm" not in result.aws_log
 
 
 @pytest.mark.parametrize(("event", "ref"), [("pull_request", "refs/pull/7/merge"), ("push", "refs/heads/feature"), ("labeled", "")])
@@ -519,7 +618,7 @@ def test_a_message_is_valid_json_with_awkward_characters(tmp_path, fakes):
 
 def test_every_aws_call_is_bounded(tmp_path, fakes):
     calls = prod(tmp_path, fakes).aws_log.splitlines()
-    assert [call.split()[0] for call in calls] == ["sts", "secretsmanager"]
+    assert [call.split()[0] for call in calls] == ["sts", "ssm", "secretsmanager"]
     assert all("--cli-connect-timeout 3 --cli-read-timeout 5" in call for call in calls)
     assert "export AWS_MAX_ATTEMPTS=2" in SCRIPT.read_text()
 
