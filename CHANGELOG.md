@@ -1,3 +1,9 @@
+## 0.21.0 (2026-12-23)
+
+### Feat
+
+- **PLAT-934**: post deploy outcomes from deploy-cdk to Slack (#110)
+
 ## 0.20.0 (2026-12-23)
 
 ### Feat
