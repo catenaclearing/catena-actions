@@ -1,3 +1,9 @@
+## 0.22.0 (2026-12-23)
+
+### Feat
+
+- **PLAT-59**: post prod deploy results to #production-deploys (#113)
+
 ## 0.21.0 (2026-12-23)
 
 ### Feat
