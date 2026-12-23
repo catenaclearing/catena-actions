@@ -216,6 +216,7 @@ def position(name_or_id: str) -> int:
 
 def test_the_lock_is_taken_after_credentials_and_before_anything_is_deployed():
     order = [
+        position("prod-gate"),
         position("Configure AWS credentials"),
         position("dev-lock-gate"),
         position("early-guard"),

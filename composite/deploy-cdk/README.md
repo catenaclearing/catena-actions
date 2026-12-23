@@ -115,3 +115,65 @@ the step only warns and the deploy synthesizes and builds after taking the lock,
 ownership check fails, nothing is built or published, and the guard before the deploy stops the job as it always did. Production,
 management and every repo outside `dev_lock_repos` skip both the build-first step and the lock, and run the same single
 `cdk deploy` they always did.
+
+## The prod gate (PLAT-936)
+
+In the production account only (`prod_account_id`, found with `aws sts get-caller-identity`), the step `prod-gate`
+runs before anything is installed or built, and stops the deploy when:
+
+1. prod is **frozen**: `prod is frozen: <reason>`. A freeze wins, even over the actor's own quicksilver.
+2. **quicksilver** is active and held by someone else: `prod is held by <name> until <US Eastern time>`. The Slack user
+   linked to `github.actor` must be the holder and, when someone else re-runs the workflow, so must the one linked to
+   `github.triggering_actor`; a login with no link counts as someone else. An expired quicksilver is ignored.
+
+Either way it writes a held-run entry and sets the step output `outcome` (`skipped`, `allowed`, `held` or `error`)
+before exiting, so a later `if: always()` step in the same composite can read `steps.prod-gate.outputs.outcome`. There
+is no composite-level `outputs` block. In any other account it outputs `skipped` and makes no table calls. It is meant
+to fail the job, so it has no `continue-on-error`.
+
+It **fails closed**: if the state can't be read (CLI error, timeout, missing table, unexpected item shape), prod
+deploys stop with outcome `error`, unless the break-glass is on. A failed account lookup does the same, since it could be
+production, so an STS failure also stops deploys to development and other accounts. Every `aws` call has 3 s connect /
+5 s read timeouts and 2 attempts.
+
+The gate has its own credentials, from the step `prod-gate-credentials`: the deploy role through OIDC, with a session
+policy that allows only the calls below, passed to the gate step alone. The installs never see them, and the full deploy
+credentials are configured after the installs. Without a GitHub OIDC token (`permissions: id-token: write`) the deploy
+stops before the gate.
+
+Only `deploy-cdk` has this gate. `deploy-cdk-static-site` does not: today only this repo's dummy development stack uses
+it, so add the gate there before using it for a production stack.
+
+### Assumed interface (PLAT-935 builds it)
+
+Inputs `prod_gate_table_name` (default `catena-prod-deploy-control`, in `aws_region`) and `prod_account_id`. Keys are
+`pk` / `sk` (strings), reads are consistent.
+
+| Item | pk | sk | Attributes |
+| --- | --- | --- | --- |
+| Freeze (exists = frozen) | `FREEZE` | `CURRENT` | `reason`, `set_by`, `set_at` (epoch s) |
+| Quicksilver (active if `expires_at` > now) | `QUICKSILVER` | `CURRENT` | `holder_slack_user`, `holder_name`, `expires_at` (epoch s), `approved_by`, `reason` |
+| GitHub to Slack | `USER#github` | GitHub login, lowercased | `slack_user` |
+| Held run | `HELD#prod` | `<epoch ms, 13 digits>#<owner/repo>#<run_id>#<run_attempt>#<job>#<stack>` | `repo`, `stack`, `run_id`, `run_attempt`, `job`, `actor`, `sha`, `ref`, `run_url`, `held_at` (N), `reason` (`freeze`/`quicksilver`), `ttl` (N, 30 days) |
+| Held-run marker | `HELDKEY#prod` | `<owner/repo>#<run_id>#<run_attempt>#<job>#<stack>` | `ttl` |
+
+The sort key of a held run starts with the time, so the entry itself is not deterministic. To keep one entry per run,
+attempt, job and stack, the gate writes the held run and the marker in one `TransactWriteItems`, the marker with
+`attribute_not_exists(pk)`: a repeat fails the condition and adds nothing, and a new attempt has its own marker. The
+role therefore needs `dynamodb:GetItem` and `dynamodb:PutItem` on the table, and `ssm:GetParameter` on the break-glass
+parameter. If the write fails after the decision, the job still fails as held, with a warning.
+
+### Break-glass
+
+SSM parameter `/platform/prod-gate/break-glass` in the production account (in `aws_region`). It is read only after a
+table read or the account lookup fails. If its value is exactly `on`, the deploy continues with a loud `::warning::`
+(outcome `allowed`); a missing, unreadable or any other value (`off`, `ON`, ...) stays closed. It does not override a
+freeze or quicksilver that was read successfully: when quicksilver is active but the GitHub link of the actor or of
+whoever re-ran it can't be read, the deploy is held and recorded, whatever the break-glass says. Who can set it is IAM in
+PLAT-935 (admins only). Turn it off again by setting the value to `off` (or deleting the parameter) once the table is back.
+
+### Rollout
+
+PLAT-935's table and IAM (read on the table, write of held entries, read of the break-glass parameter) must be in
+production **before** this reaches `v0`; otherwise every prod deploy fails closed. A freeze set after the gate has
+passed does not stop a deploy already past it.
