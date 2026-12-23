@@ -222,7 +222,7 @@ def fakes_fixture(tmp_path: Path) -> Path:
         # Like the real get-parameters: a blank name fails the call, an unknown one is listed in InvalidParameters.
         "  ssm)\n"
         '    [ -n "$FAKE_SSM_FAIL" ] && { echo "AccessDeniedException" >&2; exit 254; }\n'
-        '    [ -n "$FAKE_SSM_DENY" ] && [[ " $* " == *" $FAKE_SSM_DENY "* ]] && { echo "AccessDeniedException" >&2; exit 254; }\n'
+        '    case " $* " in *" ${FAKE_SSM_DENY:-none} "*) echo "AccessDeniedException" >&2; exit 254 ;; esac\n'
         "    shift 3\n"
         "    for arg; do\n"
         "      shift\n"
