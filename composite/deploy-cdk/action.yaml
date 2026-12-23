@@ -488,12 +488,20 @@ runs:
         PREBUILT_ASSEMBLY: ${{ steps.prebuild.outputs.assembly }}
         LANGUAGE: ${{ inputs.language }}
 
+    # Checked again here: when the deploy stops at "Require GitHub OIDC", the always() steps below still run.
+    - name: Check for GitHub OIDC before the deploy outcome post
+      id: deploy-outcome-oidc
+      if: always()
+      continue-on-error: true
+      shell: bash
+      run: if [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then echo "available=true" >> "$GITHUB_OUTPUT"; fi
+
     # Credentials for the outcome post only, limited to reading the Slack token. The post can't use the deploy credentials:
     # they are never configured when the gate holds the deploy or an install fails. Through OIDC and as outputs, as for
     # the prod gate. A failure here can't fail or stall the deploy; the script then posts nothing and says why.
     - name: Get credentials for the deploy outcome post
       id: deploy-outcome-credentials
-      if: always()
+      if: always() && steps.deploy-outcome-oidc.outputs.available == 'true'
       continue-on-error: true
       uses: aws-actions/configure-aws-credentials@v6
       with:
@@ -501,6 +509,7 @@ runs:
         role-session-name: ${{ github.event.repository.name }}-${{ github.actor }}
         aws-region: ${{ inputs.aws_region }}
         role-chaining: false
+        translate-env-variables: false
         output-credentials: true
         output-env-credentials: false
         retry-max-attempts: 3

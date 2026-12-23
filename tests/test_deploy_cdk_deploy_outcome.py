@@ -76,10 +76,24 @@ def test_the_outcome_step_reads_the_prod_gate_outcome_and_the_dev_lock_block():
 
 def test_the_outcome_credentials_step_runs_just_before_and_cannot_fail_or_stall_the_deploy():
     assert CREDENTIALS_STEP["id"] == "deploy-outcome-credentials"
-    assert CREDENTIALS_STEP["if"] == "always()"
+    assert CREDENTIALS_STEP["if"] == "always() && steps.deploy-outcome-oidc.outputs.available == 'true'"
     assert CREDENTIALS_STEP["continue-on-error"] is True
     assert CREDENTIALS_STEP["with"]["retry-max-attempts"] == 3
     assert CREDENTIALS_STEP["with"]["action-timeout-s"] == 30
+
+
+@pytest.mark.parametrize(("token", "written"), [("a-token", "available=true\n"), ("", ""), (None, "")])
+def test_without_a_github_oidc_token_the_outcome_credentials_step_is_skipped(tmp_path, token, written):
+    """Even with other AWS logins available in the job."""
+    check = STEPS[-3]
+    assert (check["id"], check["if"], check["continue-on-error"]) == ("deploy-outcome-oidc", "always()", True)
+    output = tmp_path / "output"
+    output.touch()
+    env = {"GITHUB_OUTPUT": str(output), "AWS_PROFILE": "other", "WEB_IDENTITY_TOKEN_FILE": "token-file"}
+    if token is not None:
+        env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = token
+    subprocess.run(["/bin/bash", "-e", "-c", check["run"]], env=env, check=True)  # noqa: S603
+    assert output.read_text() == written
 
 
 def test_the_outcome_credentials_are_the_deploy_role_through_oidc_and_reach_only_the_outcome_step():
@@ -89,6 +103,8 @@ def test_the_outcome_credentials_are_the_deploy_role_through_oidc_and_reach_only
     assert deploy["with"].items() <= CREDENTIALS_STEP["with"].items()
     assert CREDENTIALS_STEP["env"] == dict.fromkeys(AWS_KEYS, "")
     assert CREDENTIALS_STEP["with"]["role-chaining"] is False
+    assert CREDENTIALS_STEP["with"]["translate-env-variables"] is False
+    assert "web-identity-token-file" not in CREDENTIALS_STEP["with"]
     assert "aws-access-key-id" not in CREDENTIALS_STEP["with"]
     assert CREDENTIALS_STEP["with"]["output-credentials"] is True
     assert CREDENTIALS_STEP["with"]["output-env-credentials"] is False
@@ -322,8 +338,15 @@ OWN = {"aws-access-key-id": "step-id", "aws-secret-access-key": "step-secret", "
 
 @pytest.mark.parametrize(
     ("outcome", "outputs"),
-    [("failure", {}), ("cancelled", {}), ("failure", OWN), ("", {}), *(("success", {**OWN, name: ""}) for name in OWN)],
-    ids=["failed", "cancelled", "failed-with-outputs", "never-ran", "no-key", "no-secret", "no-token"],
+    [
+        ("failure", {}),
+        ("skipped", {}),
+        ("cancelled", {}),
+        ("failure", OWN),
+        ("", {}),
+        *(("success", {**OWN, name: ""}) for name in OWN),
+    ],
+    ids=["failed", "skipped-without-oidc", "cancelled", "failed-with-outputs", "never-ran", "no-key", "no-secret", "no-token"],
 )
 def test_without_its_own_credentials_it_makes_no_aws_call_and_says_why(tmp_path, fakes, outcome, outputs):
     result = prod(tmp_path, fakes, IS_FAILURE="true", **with_leftover_credentials(outcome, outputs))

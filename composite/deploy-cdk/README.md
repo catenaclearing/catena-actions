@@ -213,7 +213,7 @@ or label success posts nothing. Prod always posts.
 **Credentials**: the step `deploy-outcome-credentials` (`if: always()`, `continue-on-error`, at most 30 seconds) gets the
 deploy role through OIDC with a session policy that only allows reading the token secret, and passes it to the outcome
 step alone. The deploy credentials can't be used, because they are not configured when the gate holds the deploy or an
-install fails. If the step fails, nothing is posted and no AWS call is made: credentials left by an earlier step of the
+install fails. If the step fails, or is skipped because there is no GitHub OIDC token, nothing is posted and no AWS call is made: credentials left by an earlier step of the
 job are never used.
 
 **Token**: read at runtime from AWS Secrets Manager (the `get-secret-value` call) in the account in use, with those
