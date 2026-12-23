@@ -1,3 +1,9 @@
+## 0.20.0 (2026-12-23)
+
+### Feat
+
+- **PLAT-936**: add a fail-closed prod gate for freeze and quicksilver to deploy-cdk (#109)
+
 ## 0.19.0 (2026-11-16)
 
 ### Feat
