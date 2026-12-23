@@ -225,9 +225,12 @@ def test_the_lock_is_taken_after_credentials_and_before_anything_is_deployed():
         position("dev-lock-blocked"),
         position("Guard against overwriting another service's stack"),
         position("CDK Deploy"),
+        position("deploy-outcome-credentials"),
+        position("deploy-outcome"),
     ]
     assert order == sorted(order)
     assert len(set(order)) == len(order)
+    assert position("deploy-outcome") == len(STEPS) - 1
 
 
 def test_the_gate_cannot_fail_the_job_and_runs_the_script_next_to_the_action():
@@ -292,6 +295,13 @@ def test_existing_inputs_are_unchanged():
     for name in ("role_to_assume", "aws_region", "stack_name", "machine_user_pat"):
         assert ACTION["inputs"][name]["required"] is True
     assert ACTION["inputs"]["exclusively"]["default"] == "false"
+    for name in (
+        "deploy_notify_dev_channel",
+        "deploy_notify_prod_channel",
+        "deploy_notify_oncall_subteam",
+        "deploy_notify_token_secret",
+    ):
+        assert ACTION["inputs"][name]["required"] is False
 
 
 # --- building before the lock (PLAT-590) ----------------------------------------------------------------------------

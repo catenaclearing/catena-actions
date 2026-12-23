@@ -177,3 +177,53 @@ PLAT-935 (admins only). Turn it off again by setting the value to `off` (or dele
 PLAT-935's table and IAM (read on the table, write of held entries, read of the break-glass parameter) must be in
 production **before** this reaches `v0`; otherwise every prod deploy fails closed. A freeze set after the gate has
 passed does not stop a deploy already past it.
+
+## Deploy outcome posts to Slack (PLAT-934)
+
+The last step, `deploy-outcome` (`if: always()`, `continue-on-error`, stopped after 60 seconds), posts how the deploy ended to
+Slack. The script `deploy-outcome.sh` always exits 0 and logs a one-line reason whenever it does not post (blank
+setting, no credentials, unknown account, no token, Slack error, curl timeout, missing `jq` or `curl`). A step recorded at the start
+(`deploy-start`) supplies the duration. Messages are standalone (not threaded) and read as deploy outcomes: repo, stack,
+environment, ref, PR number when there is one, the actor as a plain GitHub login (no Slack mention), short SHA, duration
+and the run link (with the attempt).
+
+**Environments** come from `aws sts get-caller-identity`: the account equal to `dev_lock_account_id` posts to the dev
+channel, `prod_account_id` to the prod channel. Management, any other account, a failed lookup or a blank account
+setting post nothing and make no Slack call.
+
+**Outcomes**: `success`, `failure`, `cancelled`, `held` (`steps.prod-gate.outputs.outcome == 'held'`, wins over failure)
+and `blocked` (the `dev-lock-blocked` step ran: dev is locked). Without a `prod-gate` step the output is empty and the
+normal outcome applies. `failure` is `github.action_status == 'failure'`, which covers this composite's own steps
+only, not caller-job steps that ran before `deploy-cdk`.
+
+**Mentions**: success, cancelled, held and blocked mention nobody. A failure mentions `<!here>`, plus
+`<!subteam^ID>` in prod only. With a blank `deploy_notify_oncall_subteam`, or one that is not a user group ID (`S...`), the prod failure posts with `<!here>` only,
+and logs a warning.
+
+**Which dev deploys post**: failures always. Success, cancelled, held and blocked only for pushes to `main`; a dev PR
+or label success posts nothing. Prod always posts.
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `deploy_notify_dev_channel` | `C0C8QNN8YBX` | Dev channel ID; blank turns dev posts off. |
+| `deploy_notify_prod_channel` | blank | Prod channel ID; blank turns prod posts off. |
+| `deploy_notify_oncall_subteam` | blank | Slack user group ID mentioned on prod failures. |
+| `deploy_notify_token_secret` | `/platform/deploy-notify/slack-bot-token` | Secrets Manager secret holding the bot token. |
+
+**Credentials**: the step `deploy-outcome-credentials` (`if: always()`, `continue-on-error`, at most 30 seconds) gets the
+deploy role through OIDC with a session policy that only allows reading the token secret, and passes it to the outcome
+step alone. The deploy credentials can't be used, because they are not configured when the gate holds the deploy or an
+install fails. If the step fails, or is skipped because there is no GitHub OIDC token, nothing is posted and no AWS call is made: credentials left by an earlier step of the
+job are never used.
+
+**Token**: read at runtime from AWS Secrets Manager (the `get-secret-value` call) in the account in use, with those
+credentials. Secrets Manager means no repo secret and no change in any caller repo, and follows PLAT-482. It is
+masked, and goes to curl only as a header on stdin, never in argv, logs or `GITHUB_OUTPUT`. A missing secret or access
+denied means no post.
+
+**One-time setup (human)**: create the prod channel and set `deploy_notify_prod_channel`; create the secret in the dev
+and prod accounts; grant the deployer role `secretsmanager:GetSecretValue` on it in each account; set the on-call user
+group ID in `deploy_notify_oncall_subteam`; invite the Slack app to both channels.
+
+**Prod-gate interface**: step id `prod-gate` writes `outcome` = `skipped` | `allowed` | `held` | `error`; only `held`
+changes the post.
